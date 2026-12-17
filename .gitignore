@@ -1,0 +1,20 @@
+# OS / Editor junk
+.DS_Store
+Thumbs.db
+*.swp
+
+# Original reference DMG & ad-hoc preview media
+Needle.dmg
+app_fly_camera_concept.png
+fly_camera_10s_preview.mp4
+fly_camera_replica_10s_preview.mp4
+
+# Rust build artifacts (4.5+ GB)
+rust/target/
+
+# Built binaries, Xcode products, dSYMs & release installers (published via GitHub Releases)
+build/
+*.dSYM/
+macos/MusicLyrics.xcodeproj/
+macos/bridge/*.dylib
+macos/Sources/Generated/

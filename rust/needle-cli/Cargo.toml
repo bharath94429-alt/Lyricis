@@ -1,0 +1,13 @@
+[package]
+name = "needle-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Deterministic CLI runner and verifier for needle-core"
+
+[dependencies]
+needle-core = { path = "../needle-core" }
+serde_json = "1.0"
+
+[lints.rust]
+unsafe_code = "forbid"

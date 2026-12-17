@@ -1,0 +1,66 @@
+name: MusicLyrics
+options:
+  bundleIdPrefix: app.musiclyrics.mac
+  deploymentTarget:
+    macOS: "14.0"
+  xcodeVersion: "16.0"
+targets:
+  MusicLyrics:
+    type: application
+    platform: macOS
+    sources:
+      - path: Sources
+      - path: Resources/Needle.icns
+    settings:
+      PRODUCT_NAME: "Music Lyrics"
+      PRODUCT_BUNDLE_IDENTIFIER: app.musiclyrics.mac
+      INFOPLIST_FILE: Resources/Info.plist
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+      SWIFT_VERSION: "5.9"
+      ARCHS: arm64
+      ENABLE_HARDENED_RUNTIME: NO
+      CODE_SIGN_IDENTITY: "-"
+      CODE_SIGNING_REQUIRED: NO
+      SWIFT_INCLUDE_PATHS:
+        - "$(PROJECT_DIR)/Sources/Generated"
+      OTHER_LDFLAGS:
+        - "$(inherited)"
+        - "$(PROJECT_DIR)/../rust/target/release/libneedle_core.a"
+        - "-framework"
+        - "AppKit"
+        - "-framework"
+        - "SwiftUI"
+        - "-framework"
+        - "Metal"
+        - "-framework"
+        - "MetalKit"
+        - "-framework"
+        - "CoreAudio"
+        - "-framework"
+        - "AudioToolbox"
+        - "-framework"
+        - "IOKit"
+        - "-framework"
+        - "QuartzCore"
+        - "-framework"
+        - "AVFoundation"
+        - "-framework"
+        - "CoreMedia"
+        - "-framework"
+        - "ServiceManagement"
+    entitlements:
+      path: Resources/Needle.entitlements
+    postBuildScripts:
+      - name: Bundle MediaRemote Perl Bridge and Shaders
+        basedOnDependencyAnalysis: false
+        script: |
+          RES="${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}"
+          mkdir -p "$RES"
+          if [ -f "${PROJECT_DIR}/bridge/libneedle_mr_bridge.dylib" ]; then
+            cp "${PROJECT_DIR}/bridge/libneedle_mr_bridge.dylib" "$RES/libneedle_mr_bridge.dylib"
+          fi
+          cp "${PROJECT_DIR}/Resources/Shaders/"*.metal "$RES/"
+          if [ -d "${PROJECT_DIR}/Resources/Fonts" ]; then
+            mkdir -p "$RES/Fonts"
+            cp "${PROJECT_DIR}/Resources/Fonts/"* "$RES/Fonts/"
+          fi
