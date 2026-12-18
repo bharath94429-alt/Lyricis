@@ -1,8 +1,8 @@
 use crate::apple_ui::{
     apple_caption, apple_card_heading, apple_divider, apple_glass_card, apple_pill_button,
     apple_segmented, apple_slider_row, apple_text_color_swatches, apple_tile_grid,
-    apple_toggle_row, apply_apple_theme, draw_icon, font_regular, font_semibold, VectorIcon,
-    APPLE_GREEN, APPLE_PINK,
+    apple_toggle_row, apply_apple_theme, draw_icon, font_regular, font_semibold, glass_rgba,
+    glass_white, VectorIcon, APPLE_GREEN, APPLE_PINK,
 };
 use crate::gfx_d3d11::{
     glow_motion_index, glow_style_index, palette_floats, CompWindowSurface, D3dContext,
@@ -252,6 +252,11 @@ impl ControlPanelWindow {
         self.modifiers = mods;
     }
 
+    pub fn release_transient_resources(&mut self) {
+        self.lyrics_preview_rt = None;
+        self.glow_preview_rt = None;
+    }
+
     pub fn render(
         &mut self,
         d3d: &D3dContext,
@@ -363,7 +368,7 @@ impl ControlPanelWindow {
             glow_master_alpha: 1.0,
             notch_width: 0.0,
             notch_height: 0.0,
-            _pad_live: 0.0,
+            max_glow_dist: 0.0,
             primary_color: pc1,
             secondary_color: pc2,
             accent_color: pc3,
@@ -384,6 +389,9 @@ impl ControlPanelWindow {
 
         let mut lyrics_prev_tid = None;
         if self.active_tab == TabSection::Lyrics {
+            if self.lyrics_preview_rt.is_none() {
+                self.lyrics_preview_rt = OffscreenTarget::new(d3d, 680, 144).ok();
+            }
             if let Some(ref rt) = self.lyrics_preview_rt {
                 if let Ok(mut st) = shared.lock() {
                     let use_sample = st.lyrics_doc.is_none()
@@ -397,12 +405,20 @@ impl ControlPanelWindow {
                     } else {
                         None
                     };
-                    let prev_chunks =
-                        std::mem::replace(&mut st.fly_chunks, self.sample_chunks.clone());
+                    let prev_chunks = if use_sample {
+                        Some(std::mem::replace(
+                            &mut st.fly_chunks,
+                            self.sample_chunks.clone(),
+                        ))
+                    } else {
+                        None
+                    };
                     stage.render_lyrics_stage_into(
                         d3d, &rt.rtv, rt.width, rt.height, 1.0, &st, true, false,
                     );
-                    st.fly_chunks = prev_chunks;
+                    if let Some(prev) = prev_chunks {
+                        st.fly_chunks = prev;
+                    }
                     if use_sample {
                         st.lyrics_doc = prev_doc;
                     }
@@ -412,6 +428,9 @@ impl ControlPanelWindow {
         }
         let mut glow_prev_tid = None;
         if self.active_tab == TabSection::AmbientLight {
+            if self.glow_preview_rt.is_none() {
+                self.glow_preview_rt = OffscreenTarget::new(d3d, 680, 144).ok();
+            }
             if let Some(ref rt) = self.glow_preview_rt {
                 draw_glow_preview(
                     d3d,
@@ -460,8 +479,18 @@ impl ControlPanelWindow {
                 .show_separator_line(false)
                 .frame(egui::Frame::none().inner_margin(egui::Margin::symmetric(12.0, 12.0)))
                 .show(ctx, |ui| {
-                    // Apple traffic-light window controls + draggable chrome bar
-                    let (bar_r, bar_resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click_and_drag());
+                    // Apple traffic-light window controls + non-overlapping draggable chrome bar
+                    let (bar_r, _) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+                    let drag_r = Rect::from_min_max(
+                        pos2((bar_r.left() + 62.0).min(bar_r.right()), bar_r.top()),
+                        bar_r.max,
+                    );
+                    let bar_resp = ui.interact(
+                        drag_r,
+                        ui.id().with("sidebar_drag_bar"),
+                        Sense::click_and_drag(),
+                    );
                     let dot_specs = [
                         (0usize, Color32::from_rgb(255, 95, 87), VectorIcon::CloseX),
                         (1usize, Color32::from_rgb(254, 188, 46), VectorIcon::MinimizeDash),
@@ -504,8 +533,8 @@ impl ControlPanelWindow {
 
                     // Apple Search Pill
                     egui::Frame::none()
-                        .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 22))
-                        .stroke(Stroke::new(1.0_f32, Color32::from_white_alpha(20)))
+                        .fill(glass_white(22))
+                        .stroke(Stroke::new(1.0_f32, glass_white(22)))
                         .rounding(9.0)
                         .inner_margin(egui::Margin::symmetric(9.0, 6.0))
                         .show(ui, |ui| {
@@ -544,7 +573,11 @@ impl ControlPanelWindow {
                     ui.add_space(8.0);
 
                     let q = self.search.trim().to_ascii_lowercase();
-                    egui::ScrollArea::vertical().id_salt("sidebar_scroll").show(ui, |ui| {
+                    let nav_max_h = (ui.available_height() - 68.0).max(80.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("sidebar_scroll")
+                        .max_height(nav_max_h)
+                        .show(ui, |ui| {
                         for &(group_name, items) in TabSection::groups() {
                             let visible_items: Vec<TabSection> = items
                                 .iter()
@@ -575,17 +608,9 @@ impl ControlPanelWindow {
                                     next_tab_click = Some(sec);
                                 }
                                 if selected {
-                                    ui.painter().rect_filled(
-                                        r,
-                                        9.0,
-                                        Color32::from_rgba_unmultiplied(255, 255, 255, 40),
-                                    );
+                                    ui.painter().rect_filled(r, 9.0, glass_white(38));
                                 } else if resp.hovered() {
-                                    ui.painter().rect_filled(
-                                        r,
-                                        9.0,
-                                        Color32::from_rgba_unmultiplied(255, 255, 255, 18),
-                                    );
+                                    ui.painter().rect_filled(r, 9.0, glass_white(20));
                                 }
                                 let icon_c = pos2(r.left() + 16.0, r.center().y);
                                 draw_icon(
@@ -623,14 +648,9 @@ impl ControlPanelWindow {
                         ui.painter().rect_filled(
                             btn_r,
                             8.0,
-                            Color32::from_rgba_unmultiplied(
-                                255,
-                                255,
-                                255,
-                                if btn_resp.hovered() { 34 } else { 20 },
-                            ),
+                            glass_white(if btn_resp.hovered() { 34 } else { 20 }),
                         );
-                        ui.painter().rect_stroke(btn_r, 8.0, Stroke::new(1.0_f32, Color32::from_white_alpha(24)));
+                        ui.painter().rect_stroke(btn_r, 8.0, Stroke::new(1.0_f32, glass_white(26)));
                         draw_icon(
                             ui.painter(),
                             pos2(btn_r.left() + 16.0, btn_r.center().y),
@@ -676,8 +696,14 @@ impl ControlPanelWindow {
                     // Unified Apple header with < > history chevrons (SettingsView.swift) + section title (SettingsWindowView.swift)
                     let can_back = self.history_idx > 0;
                     let can_fwd = self.history_idx + 1 < self.history.len();
-                    let (hdr_r, hdr_resp) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click_and_drag());
+                    let (hdr_r, _) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
+                    let hdr_drag_r = Rect::from_min_max(
+                        pos2((hdr_r.left() + 54.0).min(hdr_r.right()), hdr_r.top()),
+                        hdr_r.max,
+                    );
+                    let hdr_resp =
+                        ui.interact(hdr_drag_r, ui.id().with("header_drag_bar"), Sense::click_and_drag());
 
                     let back_r = Rect::from_center_size(pos2(hdr_r.left() + 11.0, hdr_r.center().y), vec2(24.0, 24.0));
                     let fwd_r = Rect::from_center_size(pos2(hdr_r.left() + 37.0, hdr_r.center().y), vec2(24.0, 24.0));
@@ -836,7 +862,11 @@ impl ControlPanelWindow {
                                     }
                                     apple_divider(ui);
                                     ui.horizontal(|ui| {
-                                        if apple_pill_button(ui, "Create Desktop Shortcut", false) {
+                                        if apple_pill_button(
+                                            ui,
+                                            "Add Desktop & Start Menu Shortcuts",
+                                            false,
+                                        ) {
                                             action_create_shortcut = true;
                                         }
                                         if !sc_str.is_empty() {
@@ -1551,12 +1581,15 @@ impl ControlPanelWindow {
                                         "Enable Screen-Edge Ambient Light (Neon Ring)",
                                         None,
                                     );
-                                    apple_toggle_row(
+                                    if apple_toggle_row(
                                         ui,
                                         &mut draft_settings.glow_only_when_playing,
                                         "Turn On ONLY While Music Plays",
                                         None,
-                                    );
+                                    ) && !draft_settings.glow_only_when_playing
+                                    {
+                                        draft_settings.glow_calm_when_idle = true;
+                                    }
                                     apple_toggle_row(
                                         ui,
                                         &mut draft_settings.glow_sync_to_music,
@@ -1777,12 +1810,12 @@ impl ControlPanelWindow {
                                     ui.painter().rect_filled(
                                         hero_r,
                                         12.0,
-                                        Color32::from_rgba_unmultiplied(12, 11, 18, 175),
+                                        glass_rgba(12, 11, 18, 175),
                                     );
                                     ui.painter().rect_stroke(
                                         hero_r,
                                         12.0,
-                                        Stroke::new(1.0_f32, Color32::from_white_alpha(26)),
+                                        Stroke::new(1.0_f32, glass_white(28)),
                                     );
                                     draw_icon(
                                         ui.painter(),
@@ -2183,11 +2216,11 @@ fn draw_neon_presets_grid(ui: &mut Ui, s: &mut NeedleSettings) {
                     s.glow_fourth_rgb = p.c4;
                 }
                 let bg = if selected {
-                    Color32::from_rgba_unmultiplied(255, 55, 95, 76)
+                    glass_rgba(255, 55, 95, 86)
                 } else if resp.hovered() {
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 32)
+                    glass_white(34)
                 } else {
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 18)
+                    glass_white(20)
                 };
                 ui.painter().rect_filled(rect, 9.0, bg);
                 ui.painter().rect_stroke(
@@ -2198,7 +2231,7 @@ fn draw_neon_presets_grid(ui: &mut Ui, s: &mut NeedleSettings) {
                         if selected {
                             APPLE_PINK
                         } else {
-                            Color32::from_white_alpha(20)
+                            glass_white(22)
                         },
                     ),
                 );
@@ -2504,7 +2537,7 @@ fn draw_glow_preview(
         glow_master_alpha: if s.beat_glow { 1.0 } else { 0.15 },
         notch_width: nw * 0.6,
         notch_height: nh * 0.7,
-        _pad_live: 0.0,
+        max_glow_dist: 0.0,
         primary_color: c1,
         secondary_color: c2,
         accent_color: c3,

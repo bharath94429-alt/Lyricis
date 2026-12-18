@@ -4,10 +4,10 @@ use crate::gfx_d3d11::D3dContext;
 use crate::lyrics_stage::LyricsStageRenderer;
 use crate::media_smtc::start_smtc_worker;
 use crate::video_mf::LiveVideoPlayer;
-use crate::win_state::{register_embedded_fonts, AppState, SharedState};
+use crate::win_state::{log_diag, register_embedded_fonts, AppState, SharedState};
 use crate::win_windows::{
-    apply_dark_glass_backdrop, enumerate_monitors, set_taskbar_visibility, window_dpi_scale,
-    AmbientGlowWindow, DesktopOverlayWindow, LockPreviewWindow, TopIslandWindow,
+    apply_dark_glass_backdrop, enumerate_monitors, primary_work_area, set_taskbar_visibility,
+    window_dpi_scale, AmbientGlowWindow, DesktopOverlayWindow, LockPreviewWindow, TopIslandWindow,
 };
 use needle_core::state::IslandEvent;
 use std::cell::RefCell;
@@ -27,9 +27,9 @@ use windows::Win32::System::RemoteDesktop::{
 };
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, RegisterHotKey, TrackMouseEvent, MOD_CONTROL, MOD_SHIFT, TME_LEAVE,
-    TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT,
-    VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, TrackMouseEvent, MOD_CONTROL,
+    MOD_SHIFT, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END,
+    VK_ESCAPE, VK_HOME, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
@@ -37,20 +37,22 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
     FindWindowW, GetClientRect, GetCursorPos, GetSystemMetrics, GetWindowRect, IsZoomed,
-    LoadCursorW, LoadIconW, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
-    CS_DBLCLKS, CS_HREDRAW, CS_OWNDC, CS_VREDRAW, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT,
-    HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, MB_ICONASTERISK, MB_OK, MF_SEPARATOR,
-    MF_STRING, MINMAXINFO, MSG, NCCALCSIZE_PARAMS, PM_REMOVE, SM_CXPADDEDBORDER, SM_CXSIZEFRAME,
-    SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RETURNCMD, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO,
-    WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WM_USER,
-    WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
+    LoadCursorW, LoadIconW, MessageBoxW, PeekMessageW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TrackPopupMenu,
+    TranslateMessage, CS_DBLCLKS, CS_HREDRAW, CS_OWNDC, CS_VREDRAW, HTBOTTOM, HTBOTTOMLEFT,
+    HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW,
+    MB_ICONASTERISK, MB_ICONERROR, MB_OK, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG,
+    NCCALCSIZE_PARAMS, PM_REMOVE, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SWP_FRAMECHANGED,
+    SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
+    WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN,
+    WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCCALCSIZE, WM_NCHITTEST, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WM_USER, WM_WTSSESSION_CHANGE,
+    WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
+const WM_CAPTURECHANGED_MSG: u32 = 0x0215;
 
 const WM_TRAY_ICON: u32 = WM_USER + 101;
 const WM_OPEN_PANEL: u32 = WM_USER + 102;
@@ -119,11 +121,21 @@ pub fn run() {
 
     register_all_classes();
 
-    let Ok(d3d) = D3dContext::new() else {
-        return;
+    let d3d = match D3dContext::new() {
+        Ok(d) => d,
+        Err(e) => {
+            show_fatal_startup_error(&format!(
+                "Direct3D 11 graphics initialization failed: {e}\nSee %APPDATA%\\Lyricis\\lyricis.log for details."
+            ));
+            return;
+        }
     };
-    let Ok(stage) = LyricsStageRenderer::new(&d3d) else {
-        return;
+    let stage = match LyricsStageRenderer::new(&d3d) {
+        Ok(s) => s,
+        Err(e) => {
+            show_fatal_startup_error(&format!("Direct2D/DirectWrite lyrics renderer failed: {e}"));
+            return;
+        }
     };
 
     let monitors = enumerate_monitors();
@@ -134,26 +146,48 @@ pub fn run() {
         .unwrap_or(monitors[0]);
 
     let panel_hwnd = create_control_panel_hwnd(primary, taskbar_shown);
+    if panel_hwnd.0.is_null() {
+        show_fatal_startup_error("Failed to create Lyricis control panel window.");
+        return;
+    }
     apply_dark_glass_backdrop(panel_hwnd);
+    let panel_dpi = window_dpi_scale(panel_hwnd);
+    let work = primary_work_area();
+    let work_w = (work.right - work.left).max(760);
+    let work_h = (work.bottom - work.top).max(560);
+    let panel_w = ((980.0 * panel_dpi).round() as i32)
+        .min(work_w - 40)
+        .max(760);
+    let panel_h = ((700.0 * panel_dpi).round() as i32)
+        .min(work_h - 40)
+        .max(560);
+    let panel_x = work.left + (work_w - panel_w) / 2;
+    let panel_y = work.top + (work_h - panel_h) / 2;
     unsafe {
         let _ = SetWindowPos(
             panel_hwnd,
             HWND::default(),
-            0,
-            0,
-            960,
-            700,
-            SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED,
+            panel_x,
+            panel_y,
+            panel_w,
+            panel_h,
+            SWP_NOZORDER | SWP_FRAMECHANGED,
         );
     }
     let mut init_rc = RECT::default();
     unsafe {
         let _ = GetClientRect(panel_hwnd, &mut init_rc);
     }
-    let init_w = (init_rc.right - init_rc.left).max(960) as u32;
-    let init_h = (init_rc.bottom - init_rc.top).max(700) as u32;
-    let Ok(control) = ControlPanelWindow::new(&d3d, panel_hwnd, init_w, init_h) else {
-        return;
+    let init_w = (init_rc.right - init_rc.left).max(760) as u32;
+    let init_h = (init_rc.bottom - init_rc.top).max(560) as u32;
+    let control = match ControlPanelWindow::new(&d3d, panel_hwnd, init_w, init_h) {
+        Ok(c) => c,
+        Err(e) => {
+            show_fatal_startup_error(&format!(
+                "DirectComposition control panel surface failed: {e}"
+            ));
+            return;
+        }
     };
 
     unsafe {
@@ -225,8 +259,9 @@ pub fn run() {
     start_wasapi_worker(shared.clone(), shutdown.clone());
 
     unsafe {
-        let _ = SetTimer(panel_hwnd, TIMER_RENDER_ID, 16, None);
+        let _ = SetTimer(panel_hwnd, TIMER_RENDER_ID, 32, None);
         let mut msg = MSG::default();
+        let mut last_render = std::time::Instant::now();
         loop {
             while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
                 if msg.message == windows::Win32::UI::WindowsAndMessaging::WM_QUIT {
@@ -240,9 +275,47 @@ pub fn run() {
                 let _ = TranslateMessage(&msg);
                 let _ = DispatchMessageW(&msg);
             }
-            tick_and_render_all(&rt_rc);
-            std::thread::sleep(std::time::Duration::from_millis(8));
+            let (fps, idle_sleep) = {
+                let st_ok = rt_rc.borrow().shared.lock().ok().map(|st| {
+                    let playing = st
+                        .current_track
+                        .as_ref()
+                        .map(|t| t.is_playing)
+                        .unwrap_or(false);
+                    let active_vis = st.settings_window_open
+                        || st.previewing_lock_screen
+                        || st.crossfade_plan.desktop_lyrics_alpha > 0.004
+                        || st.crossfade_plan.live_video_alpha > 0.004
+                        || st.crossfade_plan.ambient_glow_alpha > 0.004
+                        || playing;
+                    (st.settings.eco_fps.clamp(30, 120), !active_vis)
+                });
+                st_ok.unwrap_or((60, false))
+            };
+            let min_interval = if idle_sleep {
+                std::time::Duration::from_millis(80)
+            } else {
+                std::time::Duration::from_micros(1_000_000 / u64::from(fps.max(1)))
+            };
+            if last_render.elapsed() >= min_interval {
+                last_render = std::time::Instant::now();
+                tick_and_render_all(&rt_rc);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(if idle_sleep {
+                32
+            } else {
+                4
+            }));
         }
+    }
+}
+
+fn show_fatal_startup_error(msg: &str) {
+    log_diag(&format!("FATAL: {msg}"));
+    unsafe {
+        let title = HSTRING::from("Lyricis Startup Error");
+        let body = HSTRING::from(msg);
+        let _ = MessageBoxW(HWND::default(), &body, &title, MB_OK | MB_ICONERROR);
     }
 }
 
@@ -312,6 +385,10 @@ fn tick_and_render_all(rt_rc: &Rc<RefCell<RuntimeState>>) {
     }
     if want_panel != rt.last_panel_visible {
         rt.last_panel_visible = want_panel;
+        if !want_panel {
+            rt.control.release_transient_resources();
+            rt.stage.atlas.trim_idle();
+        }
         unsafe {
             let _ = ShowWindow(panel_hwnd, if want_panel { SW_SHOW } else { SW_HIDE });
             if want_panel {
@@ -328,8 +405,20 @@ fn tick_and_render_all(rt_rc: &Rc<RefCell<RuntimeState>>) {
             .copied()
             .find(|m| m.is_primary)
             .unwrap_or(mons[0]);
-        rt.lock_win = LockPreviewWindow::new(&rt.d3d, LOCK_CLASS, pri).ok();
+        match LockPreviewWindow::new(&rt.d3d, LOCK_CLASS, pri) {
+            Ok(lw) => {
+                log_diag("LockPreviewWindow created OK");
+                rt.lock_win = Some(lw);
+            }
+            Err(e) => {
+                log_diag(&format!("LockPreviewWindow::new FAILED: {e}"));
+                if let Ok(mut st) = rt.shared.lock() {
+                    st.previewing_lock_screen = false;
+                }
+            }
+        }
     } else if !want_lock && rt.lock_win.is_some() {
+        log_diag("LockPreviewWindow destroyed");
         if let Some(lw) = rt.lock_win.take() {
             lw.destroy();
         }
@@ -342,6 +431,12 @@ fn tick_and_render_all(rt_rc: &Rc<RefCell<RuntimeState>>) {
 
     // Sync hardware Live Video decoder & pause automatically when faded out
     let has_vid = !vid_path.is_empty() && vid_alpha > 0.004;
+    if !vid_path.is_empty() && vid_pause != rt_ref.video_player.is_paused {
+        log_diag(&format!(
+            "LiveVideo playback={} vid_alpha={vid_alpha:.3} desk_alpha={desk_alpha:.3}",
+            if vid_pause { "paused" } else { "playing" }
+        ));
+    }
     if !vid_path.is_empty() {
         rt_ref
             .video_player
@@ -364,24 +459,26 @@ fn tick_and_render_all(rt_rc: &Rc<RefCell<RuntimeState>>) {
         || (album_desk && playing && desk_style != needle_core::types::DesktopStyle::Lyrics);
     for dw in &mut rt_ref.desktop_wins {
         if dw.current_layer != layer_mode {
-            dw.apply_layer(layer_mode);
+            dw.apply_layer(&rt_ref.d3d, layer_mode);
         }
         dw.set_visible(show_desk);
         if show_desk {
-            if let Some(rtv) = dw.surface.rtv_ref().cloned() {
-                let dpi = window_dpi_scale(dw.hwnd);
-                if let Ok(st) = rt_ref.shared.lock() {
-                    rt_ref.stage.render_desktop_canvas(
-                        &rt_ref.d3d,
-                        &rtv,
-                        dw.surface.width,
-                        dw.surface.height,
-                        dpi,
-                        &st,
-                        vid_srv.as_ref(),
-                    );
+            if let Some(ref surf) = dw.surface {
+                if let Some(rtv) = surf.rtv_ref().cloned() {
+                    let dpi = window_dpi_scale(dw.hwnd);
+                    if let Ok(st) = rt_ref.shared.lock() {
+                        rt_ref.stage.render_desktop_canvas(
+                            &rt_ref.d3d,
+                            &rtv,
+                            surf.width,
+                            surf.height,
+                            dpi,
+                            &st,
+                            vid_srv.as_ref(),
+                        );
+                    }
+                    surf.present();
                 }
-                dw.surface.present();
             }
         }
     }
@@ -427,15 +524,17 @@ fn create_control_panel_hwnd(mon: crate::shared::MonitorMetrics, show_in_taskbar
         } else {
             WS_EX_TOOLWINDOW
         };
-        let w = 960.min((mon.width - 80).max(760));
-        let h = 700.min((mon.height - 80).max(580));
+        let w = 980.min((mon.width - 80).max(760));
+        let h = 700.min((mon.height - 80).max(560));
         let x = mon.x + (mon.width - w) / 2;
         let y = mon.y + (mon.height - h) / 2;
+        // WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU removes DWM ghost `_ [] X`
+        // while keeping native Windows 11 rounded corners, shadow, Aero Snap, and 8-edge resizing.
         CreateWindowExW(
             base_ex | WS_EX_NOREDIRECTIONBITMAP,
             &cls,
             &title,
-            WS_OVERLAPPEDWINDOW,
+            WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU,
             x,
             y,
             w,
@@ -496,6 +595,9 @@ unsafe extern "system" fn overlay_wnd_proc(
 ) -> LRESULT {
     if msg == WM_ERASEBKGND {
         return LRESULT(1);
+    }
+    if msg == WM_NCHITTEST {
+        return LRESULT(windows::Win32::UI::WindowsAndMessaging::HTTRANSPARENT as isize);
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
@@ -644,8 +746,12 @@ unsafe extern "system" fn panel_wnd_proc(
             }
         }
         WM_GETMINMAXINFO => {
+            let dpi = window_dpi_scale(hwnd).max(1.0);
             let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
-            mmi.ptMinTrackSize = POINT { x: 760, y: 560 };
+            mmi.ptMinTrackSize = POINT {
+                x: (760.0 * dpi).round() as i32,
+                y: (560.0 * dpi).round() as i32,
+            };
             return LRESULT(0);
         }
         WM_NCHITTEST => {
@@ -653,7 +759,7 @@ unsafe extern "system" fn panel_wnd_proc(
             if GetWindowRect(hwnd, &mut wr).is_ok() && !IsZoomed(hwnd).as_bool() {
                 let x = ((lparam.0 & 0xFFFF) as i16) as i32;
                 let y = (((lparam.0 >> 16) & 0xFFFF) as i16) as i32;
-                let grip = 6;
+                let grip = (8.0 * window_dpi_scale(hwnd)).round().max(6.0) as i32;
                 let on_l = x >= wr.left && x < wr.left + grip;
                 let on_r = x <= wr.right && x > wr.right - grip;
                 let on_t = y >= wr.top && y < wr.top + grip;
@@ -777,15 +883,29 @@ unsafe extern "system" fn panel_wnd_proc(
             return LRESULT(0);
         }
         WM_TIMER => {
+            // Re-render smoothly even during Win32 modal resize/drag loops
             PANEL_TARGET.with(|slot| {
                 if let Some(ref rc) = *slot.borrow() {
+                    if let Ok(rt) = rc.try_borrow() {
+                        if !rt.last_panel_visible {
+                            return;
+                        }
+                    }
                     tick_and_render_all(rc);
                 }
             });
             return LRESULT(0);
         }
-        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP | WM_MOUSEWHEEL
-        | WM_KEYDOWN | WM_KEYUP | WM_CHAR => {
+        WM_MOUSEMOVE
+        | WM_MOUSELEAVE_MSG
+        | WM_CAPTURECHANGED_MSG
+        | WM_LBUTTONDOWN
+        | WM_LBUTTONDBLCLK
+        | WM_LBUTTONUP
+        | WM_MOUSEWHEEL
+        | WM_KEYDOWN
+        | WM_KEYUP
+        | WM_CHAR => {
             let dpi = window_dpi_scale(hwnd).max(0.5);
             PANEL_TARGET.with(|slot| {
                 if let Some(ref rc) = *slot.borrow() {
@@ -805,10 +925,11 @@ unsafe extern "system" fn panel_wnd_proc(
                                 rt.control
                                     .push_event(egui::Event::PointerMoved(egui::pos2(x, y)));
                             }
-                            WM_MOUSELEAVE_MSG => {
+                            WM_MOUSELEAVE_MSG | WM_CAPTURECHANGED_MSG => {
                                 rt.control.push_event(egui::Event::PointerGone);
                             }
                             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                                let _ = SetCapture(hwnd);
                                 let (x, y) = unpack_pos(lparam, dpi);
                                 rt.control.push_event(egui::Event::PointerButton {
                                     pos: egui::pos2(x, y),
@@ -825,6 +946,7 @@ unsafe extern "system" fn panel_wnd_proc(
                                     pressed: false,
                                     modifiers: mods,
                                 });
+                                let _ = ReleaseCapture();
                             }
                             WM_MOUSEWHEEL => {
                                 let delta = ((wparam.0 >> 16) as i16) as f32 / 120.0 * 32.0;
@@ -842,6 +964,11 @@ unsafe extern "system" fn panel_wnd_proc(
                                 }
                             }
                             WM_KEYDOWN | WM_KEYUP => {
+                                if msg == WM_KEYDOWN && wparam.0 == VK_ESCAPE.0 as usize {
+                                    if let Ok(mut st) = rt.shared.lock() {
+                                        st.previewing_lock_screen = false;
+                                    }
+                                }
                                 if let Some(k) = vk_to_egui(wparam.0 as u16) {
                                     rt.control.push_event(egui::Event::Key {
                                         key: k,

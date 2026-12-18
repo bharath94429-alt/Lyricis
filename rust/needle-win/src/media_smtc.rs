@@ -136,7 +136,11 @@ fn poll_smtc(
         || lower_id.contains("firefox")
         || lower_id.contains("brave")
         || lower_id.contains("opera")
-        || lower_id.contains("vivaldi");
+        || lower_id.contains("vivaldi")
+        || lower_id.contains("zen")
+        || lower_id.contains("arc")
+        || lower_id.contains("floorp")
+        || lower_id.contains("waterfox");
     if is_browser && !browser_videos {
         update_no_track(state, cached_art_key);
         return;

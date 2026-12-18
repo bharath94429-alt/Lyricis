@@ -11,6 +11,21 @@ pub const APPLE_PINK: Color32 = Color32::from_rgb(255, 45, 85);
 pub const APPLE_BLUE: Color32 = Color32::from_rgb(10, 132, 255);
 pub const APPLE_GREEN: Color32 = Color32::from_rgb(48, 209, 88);
 
+/// True linear-in-alpha premultiplied white for DX11 `_UNORM` swapchains (`sRGB * a`, avoiding `ecolor`'s gamma inflation on low-alpha glass surfaces).
+pub const fn glass_white(a: u8) -> Color32 {
+    Color32::from_rgba_premultiplied(a, a, a, a)
+}
+
+/// True linear-in-alpha premultiplied RGBA for DX11 `_UNORM` glass fills (`r*a/255`).
+pub const fn glass_rgba(r: u8, g: u8, b: u8, a: u8) -> Color32 {
+    Color32::from_rgba_premultiplied(
+        ((r as u16 * a as u16) / 255) as u8,
+        ((g as u16 * a as u16) / 255) as u8,
+        ((b as u16 * a as u16) / 255) as u8,
+        a,
+    )
+}
+
 pub fn font_regular(size: f32) -> FontId {
     FontId::new(size, FontFamily::Proportional)
 }
@@ -71,23 +86,23 @@ pub enum VectorIcon {
 pub fn apply_apple_theme(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
     style.visuals = egui::Visuals::dark();
-    style.visuals.window_fill = Color32::from_rgba_unmultiplied(24, 21, 29, 242);
+    style.visuals.window_fill = glass_rgba(24, 21, 29, 242);
     style.visuals.panel_fill = Color32::TRANSPARENT;
-    style.visuals.extreme_bg_color = Color32::from_rgba_unmultiplied(255, 255, 255, 20);
-    style.visuals.faint_bg_color = Color32::from_rgba_unmultiplied(255, 255, 255, 10);
-    style.visuals.window_stroke = Stroke::new(1.0_f32, Color32::from_white_alpha(26));
+    style.visuals.extreme_bg_color = glass_white(20);
+    style.visuals.faint_bg_color = glass_white(12);
+    style.visuals.window_stroke = Stroke::new(1.0_f32, glass_white(26));
     style.visuals.window_rounding = Rounding::same(11.0);
     style.visuals.menu_rounding = Rounding::same(10.0);
-    style.visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(255, 45, 85, 210);
+    style.visuals.selection.bg_fill = glass_rgba(255, 45, 85, 215);
     style.visuals.selection.stroke = Stroke::NONE;
     style.visuals.widgets.noninteractive.bg_fill = Color32::TRANSPARENT;
     style.visuals.widgets.noninteractive.fg_stroke =
         Stroke::new(1.0_f32, Color32::from_white_alpha(225));
-    style.visuals.widgets.inactive.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 22);
+    style.visuals.widgets.inactive.bg_fill = glass_white(22);
     style.visuals.widgets.inactive.bg_stroke = Stroke::NONE;
     style.visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, Color32::from_white_alpha(232));
     style.visuals.widgets.inactive.rounding = Rounding::same(7.0);
-    style.visuals.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 34);
+    style.visuals.widgets.hovered.bg_fill = glass_white(36);
     style.visuals.widgets.hovered.bg_stroke = Stroke::NONE;
     style.visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
     style.visuals.widgets.hovered.rounding = Rounding::same(7.0);
@@ -106,8 +121,8 @@ pub fn apply_apple_theme(ctx: &egui::Context) {
 /// Exact macOS `GlassCard` (cornerRadius: 14, white@7% fill, white@10% 1px stroke).
 pub fn apple_glass_card(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
     Frame::none()
-        .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 16))
-        .stroke(Stroke::new(1.0_f32, Color32::from_white_alpha(24)))
+        .fill(glass_white(18))
+        .stroke(Stroke::new(1.0_f32, glass_white(26)))
         .rounding(Rounding::same(14.0))
         .inner_margin(Margin::symmetric(16.0, 14.0))
         .show(ui, |ui| {
@@ -121,8 +136,7 @@ pub fn apple_glass_card(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
 pub fn apple_divider(ui: &mut Ui) {
     ui.add_space(1.0);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-    ui.painter()
-        .rect_filled(rect, 0.0, Color32::from_white_alpha(20));
+    ui.painter().rect_filled(rect, 0.0, glass_white(22));
     ui.add_space(1.0);
 }
 
@@ -170,22 +184,15 @@ pub fn apple_toggle_row(ui: &mut Ui, on: &mut bool, title: &str, subtitle: Optio
                 changed = true;
             }
             let t = ui.ctx().animate_bool_with_time(id, *on, 0.14);
-            let track_col = lerp_color(
-                Color32::from_rgba_unmultiplied(255, 255, 255, 42),
-                APPLE_BLUE,
-                t,
-            );
+            let track_col = lerp_color(glass_white(46), APPLE_BLUE, t);
             let r = rect.height() * 0.5;
             ui.painter().rect_filled(rect, r, track_col);
 
             let knob_x = rect.left() + r + t * (rect.width() - rect.height());
             let knob_c = pos2(knob_x, rect.center().y);
             let knob_r = r - 2.0;
-            ui.painter().circle_filled(
-                knob_c + vec2(0.0, 0.8),
-                knob_r,
-                Color32::from_black_alpha(65),
-            );
+            ui.painter()
+                .circle_filled(knob_c + vec2(0.0, 0.8), knob_r, glass_rgba(0, 0, 0, 65));
             ui.painter().circle_filled(knob_c, knob_r, Color32::WHITE);
         });
     });
@@ -203,11 +210,7 @@ pub fn apple_segmented<T: PartialEq + Copy>(
     let n = items.len().max(1);
     let outer_h = 27.0;
     let (outer, _) = ui.allocate_exact_size(vec2(total_w, outer_h), Sense::hover());
-    ui.painter().rect_filled(
-        outer,
-        7.5,
-        Color32::from_rgba_unmultiplied(255, 255, 255, 20),
-    );
+    ui.painter().rect_filled(outer, 7.5, glass_white(22));
 
     let pad = 2.0;
     let seg_w = (outer.width() - pad * 2.0) / n as f32;
@@ -225,11 +228,7 @@ pub fn apple_segmented<T: PartialEq + Copy>(
         if active {
             ui.painter().rect_filled(seg_rect, 6.0, APPLE_PINK);
         } else if resp.hovered() {
-            ui.painter().rect_filled(
-                seg_rect,
-                6.0,
-                Color32::from_rgba_unmultiplied(255, 255, 255, 16),
-            );
+            ui.painter().rect_filled(seg_rect, 6.0, glass_white(18));
         }
         ui.painter().text(
             seg_rect.center(),
@@ -279,11 +278,7 @@ pub fn apple_slider_row(
                 format!("{:.0}{unit}", *val * mult)
             };
             let (badge_rect, _) = ui.allocate_exact_size(vec2(54.0, 21.0), Sense::hover());
-            ui.painter().rect_filled(
-                badge_rect,
-                6.0,
-                Color32::from_rgba_unmultiplied(255, 255, 255, 22),
-            );
+            ui.painter().rect_filled(badge_rect, 6.0, glass_white(24));
             ui.painter().text(
                 badge_rect.center(),
                 Align2::CENTER_CENTER,
@@ -313,8 +308,7 @@ pub fn apple_slider_row(
             let track_r = rect.right() - 7.0;
             let track_rect =
                 Rect::from_min_max(pos2(track_l, track_y - 1.75), pos2(track_r, track_y + 1.75));
-            ui.painter()
-                .rect_filled(track_rect, 1.75, Color32::from_white_alpha(44));
+            ui.painter().rect_filled(track_rect, 1.75, glass_white(48));
 
             let knob_x = track_l + t_cur * (track_r - track_l);
             let fill_rect =
@@ -329,7 +323,7 @@ pub fn apple_slider_row(
             ui.painter().circle_filled(
                 pos2(knob_x, track_y + 0.9),
                 knob_r,
-                Color32::from_black_alpha(75),
+                glass_rgba(0, 0, 0, 75),
             );
             ui.painter()
                 .circle_filled(pos2(knob_x, track_y), knob_r, Color32::WHITE);
@@ -368,11 +362,16 @@ pub fn apple_tile_grid<T: PartialEq + Copy>(
                 let bg = if active {
                     APPLE_PINK
                 } else if resp.hovered() {
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 34)
+                    glass_white(36)
                 } else {
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 20)
+                    glass_white(22)
                 };
                 ui.painter().rect_filled(rect, rad, bg);
+                ui.painter().rect_stroke(
+                    rect,
+                    rad,
+                    Stroke::new(0.8_f32, glass_white(if active { 45 } else { 18 })),
+                );
                 let icon_c = pos2(rect.center().x, rect.top() + if tall { 22.0 } else { 19.0 });
                 draw_icon(
                     ui.painter(),
@@ -424,11 +423,11 @@ pub fn apple_text_color_swatches(ui: &mut Ui, mode: &mut LyricsTextColorMode) ->
             changed = true;
         }
         let pill_bg = if from_alb {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 42)
+            glass_white(44)
         } else if pill_resp.hovered() {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 24)
+            glass_white(26)
         } else {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 14)
+            glass_white(16)
         };
         ui.painter().rect_filled(pill_r, 13.0, pill_bg);
         let wheel_c = pos2(pill_r.left() + 14.0, pill_r.center().y);
@@ -488,7 +487,7 @@ pub fn apple_pill_button(ui: &mut Ui, label: &str, prominent: bool) -> bool {
         .fill(if prominent {
             APPLE_PINK
         } else {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 28)
+            glass_white(30)
         })
         .stroke(Stroke::NONE)
         .rounding(7.5)
@@ -507,9 +506,9 @@ pub fn apple_icon_circle_btn(
     let bg = if accent {
         APPLE_PINK
     } else if resp.hovered() {
-        Color32::from_rgba_unmultiplied(255, 255, 255, bg_alpha.saturating_add(28))
+        glass_white(bg_alpha.saturating_add(28))
     } else {
-        Color32::from_rgba_unmultiplied(255, 255, 255, bg_alpha)
+        glass_white(bg_alpha)
     };
     ui.painter().circle_filled(rect.center(), size * 0.5, bg);
     draw_icon(
@@ -1037,7 +1036,7 @@ fn draw_arc(p: &Painter, c: Pos2, r: f32, start_ang: f32, end_ang: f32, stroke: 
 
 fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
-    Color32::from_rgba_unmultiplied(
+    Color32::from_rgba_premultiplied(
         (a.r() as f32 + (b.r() as f32 - a.r() as f32) * t).round() as u8,
         (a.g() as f32 + (b.g() as f32 - a.g() as f32) * t).round() as u8,
         (a.b() as f32 + (b.b() as f32 - a.b() as f32) * t).round() as u8,

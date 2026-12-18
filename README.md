@@ -2,9 +2,8 @@
 
 **Lyricis** (Windows) & **Music Lyrics** (macOS) bring full-desktop kinetic synced lyrics, **Live Video Wallpaper** with automatic music-fade/pause, a **Top Dynamic Island**, **4-Color Ambient Rim Light**, and **Lock Screen** visuals — all powered by a shared safe Rust engine (`needle-core`, `#![forbid(unsafe_code)]`).
 
-- **Downloads (Windows & macOS):** [Latest Releases (`v1.7.0`)](https://github.com/bharath94429-alt/Lyricis/releases)
-  - Windows Installer: `Lyricis-Windows-Setup.exe`
-  - Windows Standalone: `Lyricis.exe` / `Lyricis-Windows-Portable.zip` (static CRT, zero external DLLs)
+- **Downloads (Windows & macOS):** [Latest Releases (`v1.8.0`)](https://github.com/bharath94429-alt/Lyricis/releases)
+  - Windows (Single Universal Executable, zero installers or external DLLs): `Lyricis.exe` (works on Windows 10/11 x64 & ARM64, includes built-in system tray, Startup toggle, and Start Menu / Desktop shortcut creation)
   - macOS Universal/arm64 DMG: `MusicLyrics-Rust.dmg`
 
 ## Highlights & Features
@@ -27,23 +26,21 @@
 | Component | Target | Key Stack |
 |---|---|---|
 | `rust/needle-core` | Shared cross-platform engine | Pure Rust (`#![forbid(unsafe_code)]`), LRC/word sync, `ytm-rs` parser, animations, settings, DSP |
-| `rust/needle-win` | Windows 10/11 (`Lyricis.exe`) | Rust, Direct3D 11 + DirectComposition HLSL shaders, Direct2D/DirectWrite, SMTC, WASAPI, Media Foundation, Win32 Acrylic + `egui` Control Panel, NSIS |
+| `rust/needle-win` | Windows 10/11 (`Lyricis.exe`) | Rust, Direct3D 11 + DirectComposition & Layered HLSL shaders, Direct2D/DirectWrite, SMTC, WASAPI, Media Foundation, Win32 Acrylic/Glass + `egui` Control Panel |
 | `macos/` | macOS 14+ (`Music Lyrics.app`) | SwiftUI + AppKit + Metal (`LiveShaders.metal`, `LyricsShaders.metal`) + UniFFI (`0.32.2`) bindings |
 
 ## Building from Source
 
-### Windows (`Lyricis.exe` + NSIS Installer, cross-compiled on macOS via `cargo-xwin`)
+### Windows (`Lyricis.exe`, single-file cross-compiled on macOS via `cargo-xwin`)
 
-Requires `llvm` (`llvm-rc`, `llvm-readobj`), `lld`, `makensis`, `zip`, `cargo-xwin`, and Rust target `x86_64-pc-windows-msvc`:
+Requires `llvm` (`llvm-rc`, `llvm-readobj`), `lld`, `cargo-xwin`, and Rust target `x86_64-pc-windows-msvc`:
 
 ```sh
 ./scripts/build_windows.sh
 ```
 
-Outputs in `build/windows/`:
-- `build/windows/Lyricis.exe`
-- `build/windows/Lyricis-Windows-Portable.zip`
-- `build/windows/Lyricis-Windows-Setup.exe`
+Output:
+- `build/windows/Lyricis.exe` (single self-contained executable)
 
 ### macOS + Full Rust Verification Suite
 

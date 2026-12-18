@@ -11,7 +11,9 @@ use needle_core::state::{IslandEvent, IslandStateSnapshot};
 use needle_core::types::{ColorPalette, EmojiIntensity, NeedleSettings};
 use needle_core::NeedleEngine;
 use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -32,8 +34,8 @@ use windows::Win32::System::Power::{
     SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
 };
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
-    HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
@@ -418,6 +420,25 @@ impl AppState {
     }
 }
 
+pub fn log_diag(msg: &str) {
+    let app_data = std::env::var_os("APPDATA")
+        .or_else(|| std::env::var_os("LOCALAPPDATA"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let dir = app_data.join("Lyricis");
+    let _ = fs::create_dir_all(&dir);
+    let log_path = dir.join("lyricis.log");
+    if let Ok(meta) = fs::metadata(&log_path) {
+        if meta.len() > 131_072 {
+            let _ = fs::write(&log_path, b"");
+        }
+    }
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log_path) {
+        let secs = unix_now_secs();
+        let _ = writeln!(f, "[{secs:.3}] {msg}");
+    }
+}
+
 pub fn unix_now_secs() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -570,7 +591,19 @@ pub fn set_run_key_registered(enable: bool) -> bool {
         let path = HSTRING::from(RUN_KEY_PATH);
         let val_name = HSTRING::from(RUN_VALUE_NAME);
         let mut hkey = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, &path, 0, KEY_WRITE, &mut hkey).is_err() {
+        if RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            &path,
+            0,
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            None,
+            &mut hkey,
+            None,
+        )
+        .is_err()
+        {
             return is_run_key_registered();
         }
         if enable {
@@ -590,45 +623,57 @@ pub fn set_run_key_registered(enable: bool) -> bool {
 }
 
 pub fn ytm_rs_support_dir() -> PathBuf {
-    let app_data = std::env::var_os("APPDATA")
-        .or_else(|| std::env::var_os("LOCALAPPDATA"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    let primary = app_data.join("io.github.grapedjuice.ytm-rs");
-    if primary.exists() {
-        return primary;
+    let candidates = [
+        std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("io.github.grapedjuice.ytm-rs")),
+        std::env::var_os("LOCALAPPDATA")
+            .map(|p| PathBuf::from(p).join("io.github.grapedjuice.ytm-rs")),
+        std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("ytm-rs")),
+        std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("ytm-rs")),
+    ];
+    for c in candidates.iter().flatten() {
+        if c.exists() {
+            return c.clone();
+        }
     }
-    let alt = app_data.join("ytm-rs");
-    if alt.exists() {
-        return alt;
-    }
-    primary
+    candidates
+        .into_iter()
+        .flatten()
+        .next()
+        .unwrap_or_else(|| PathBuf::from("io.github.grapedjuice.ytm-rs"))
 }
 
 pub fn create_desktop_shortcut_for_exe() -> String {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let Ok(exe) = std::env::current_exe() else {
         return "Could not determine executable path.".to_string();
     };
     let Some(user_profile) = std::env::var_os("USERPROFILE") else {
         return "Could not locate Desktop folder.".to_string();
     };
-    let lnk_path = PathBuf::from(user_profile)
+    let lnk_path = PathBuf::from(&user_profile)
         .join("Desktop")
         .join("Lyricis.lnk");
+    let start_menu = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(&user_profile))
+        .join("Microsoft\\Windows\\Start Menu\\Programs\\Lyricis.lnk");
     let exe_esc = exe.display().to_string().replace('\'', "''");
+    let wd_esc = exe
+        .parent()
+        .map(|p| p.display().to_string().replace('\'', "''"))
+        .unwrap_or_default();
     let lnk_esc = lnk_path.display().to_string().replace('\'', "''");
+    let sm_esc = start_menu.display().to_string().replace('\'', "''");
     let script = format!(
-        "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{}');$s.TargetPath='{}';$s.WorkingDirectory='{}';$s.IconLocation='{},0';$s.Save()",
-        lnk_esc,
-        exe_esc,
-        exe.parent().map(|p| p.display().to_string().replace('\'', "''")).unwrap_or_default(),
-        exe_esc
+        "$ws=New-Object -ComObject WScript.Shell; foreach($p in @('{}','{}')){{ $s=$ws.CreateShortcut($p); $s.TargetPath='{}'; $s.WorkingDirectory='{}'; $s.IconLocation='{},0'; $s.Save() }}",
+        lnk_esc, sm_esc, exe_esc, wd_esc, exe_esc
     );
     match std::process::Command::new("powershell")
         .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+        .creation_flags(CREATE_NO_WINDOW)
         .status()
     {
-        Ok(st) if st.success() => format!("Created Desktop shortcut at {}", lnk_path.display()),
+        Ok(st) if st.success() => "Created Desktop & Start Menu shortcuts".to_string(),
         _ => "Right-click Lyricis on the Taskbar and select 'Pin to taskbar'.".to_string(),
     }
 }

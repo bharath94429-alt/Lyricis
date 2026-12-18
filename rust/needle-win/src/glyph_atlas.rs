@@ -8,15 +8,16 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D_SIZE_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1DeviceContext, ID2D1Factory1, ID2D1RenderTarget,
+    D2D1CreateFactory, ID2D1DeviceContext, ID2D1Factory1, ID2D1RenderTarget, ID2D1SolidColorBrush,
     D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_FACTORY_TYPE_SINGLE_THREADED,
 };
 use windows::Win32::Graphics::Direct3D::D3D11_SRV_DIMENSION_TEXTURE2D;
 use windows::Win32::Graphics::Direct3D11::{
-    ID3D11ShaderResourceView, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
-    D3D11_RESOURCE_MISC_GENERATE_MIPS, D3D11_SHADER_RESOURCE_VIEW_DESC,
-    D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_SRV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    ID3D11ShaderResourceView, ID3D11Texture2D, D3D11_BIND_RENDER_TARGET,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_RESOURCE_MISC_GENERATE_MIPS,
+    D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_SRV,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
@@ -43,8 +44,12 @@ struct GlyphKey {
 
 pub struct FlyGlyphAtlas {
     d2d_ctx: ID2D1DeviceContext,
+    white_brush: ID2D1SolidColorBrush,
     dwrite: IDWriteFactory,
     formats: HashMap<(String, u32), IDWriteTextFormat>,
+    stage_tex: Option<ID3D11Texture2D>,
+    stage_bmp: Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap1>,
+    stage_size: (u32, u32),
     cache: HashMap<GlyphKey, AtlasGlyph>,
     lru: VecDeque<GlyphKey>,
 }
@@ -59,12 +64,26 @@ impl FlyGlyphAtlas {
             let d2d_ctx = d2d_dev.CreateDeviceContext(
                 windows::Win32::Graphics::Direct2D::D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
             )?;
+            let rt: ID2D1RenderTarget = d2d_ctx.cast()?;
+            let white_brush = rt.CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 1.0,
+                },
+                None,
+            )?;
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
 
             Ok(Self {
                 d2d_ctx,
+                white_brush,
                 dwrite,
                 formats: HashMap::new(),
+                stage_tex: None,
+                stage_bmp: None,
+                stage_size: (0, 0),
                 cache: HashMap::new(),
                 lru: VecDeque::new(),
             })
@@ -77,6 +96,31 @@ impl FlyGlyphAtlas {
                 self.cache.remove(&old);
             }
         }
+    }
+
+    pub fn trim_idle(&mut self) {
+        self.stage_bmp = None;
+        self.stage_tex = None;
+        self.stage_size = (0, 0);
+        while self.lru.len() > 12 {
+            if let Some(old) = self.lru.pop_front() {
+                self.cache.remove(&old);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_glyph(
+        &mut self,
+        d3d: &D3dContext,
+        text: &str,
+        between: &str,
+        trailing: &str,
+        preset: LyricsFontPreset,
+        variant: u32,
+        raster_pt: f32,
+    ) {
+        let _ = self.glyph(d3d, text, between, trailing, preset, variant, raster_pt);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -111,6 +155,72 @@ impl FlyGlyphAtlas {
             self.cache.insert(key.clone(), built);
         }
         self.cache.get(&key)
+    }
+
+    fn ensure_stage(
+        &mut self,
+        d3d: &D3dContext,
+        need_w: u32,
+        need_h: u32,
+    ) -> Option<(
+        ID3D11Texture2D,
+        windows::Win32::Graphics::Direct2D::ID2D1Bitmap1,
+    )> {
+        if self.stage_size.0 >= need_w && self.stage_size.1 >= need_h {
+            if let (Some(t), Some(b)) = (&self.stage_tex, &self.stage_bmp) {
+                return Some((t.clone(), b.clone()));
+            }
+        }
+        let w = need_w
+            .max(self.stage_size.0)
+            .next_power_of_two()
+            .clamp(256, 2048);
+        let h = need_h
+            .max(self.stage_size.1)
+            .next_power_of_two()
+            .clamp(128, 512);
+        unsafe {
+            // Single-mip (MipLevels = 1) is REQUIRED by DXGI so IDXGISurface QueryInterface succeeds!
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut tex = None;
+            d3d.device
+                .CreateTexture2D(&desc, None, Some(&mut tex))
+                .ok()?;
+            let tex = tex?;
+            let dxgi_surf: IDXGISurface = tex.cast().ok()?;
+            let bp = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                colorContext: std::mem::ManuallyDrop::new(None),
+            };
+            let bmp = self
+                .d2d_ctx
+                .CreateBitmapFromDxgiSurface(&dxgi_surf, Some(&bp))
+                .ok()?;
+            self.stage_tex = Some(tex.clone());
+            self.stage_bmp = Some(bmp.clone());
+            self.stage_size = (w, h);
+            Some((tex, bmp))
+        }
     }
 
     fn rasterize_glyph(
@@ -168,12 +278,20 @@ impl FlyGlyphAtlas {
                 .ok()?;
             let mut metrics = Default::default();
             layout.GetMetrics(&mut metrics).ok()?;
+            let overhang = layout.GetOverhangMetrics().unwrap_or_default();
 
-            let pad_px = 36u32;
-            let tex_w = ((metrics.width.ceil() as u32) + pad_px * 2).clamp(64, 2048);
-            let tex_h = ((metrics.height.ceil() as u32) + pad_px * 2).clamp(48, 512);
+            let extra_w = overhang.left.max(0.0) + overhang.right.max(0.0);
+            let extra_h = overhang.top.max(0.0) + overhang.bottom.max(0.0);
+            let pad_px = 40u32;
+            let tex_w = ((metrics.widthIncludingTrailingWhitespace.max(metrics.width) + extra_w)
+                .ceil() as u32
+                + pad_px * 2)
+                .clamp(64, 2048);
+            let tex_h = ((metrics.height + extra_h).ceil() as u32 + pad_px * 2).clamp(48, 512);
 
-            let tex_desc = D3D11_TEXTURE2D_DESC {
+            let (stage_tex, target_bmp) = self.ensure_stage(d3d, tex_w, tex_h)?;
+
+            let mip_desc = D3D11_TEXTURE2D_DESC {
                 Width: tex_w,
                 Height: tex_h,
                 MipLevels: 0,
@@ -188,40 +306,14 @@ impl FlyGlyphAtlas {
                 CPUAccessFlags: 0,
                 MiscFlags: D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32,
             };
-            let mut tex = None;
+            let mut mip_tex = None;
             d3d.device
-                .CreateTexture2D(&tex_desc, None, Some(&mut tex))
+                .CreateTexture2D(&mip_desc, None, Some(&mut mip_tex))
                 .ok()?;
-            let tex = tex?;
-            let dxgi_surf: IDXGISurface = tex.cast().ok()?;
+            let mip_tex = mip_tex?;
 
-            let bp = D2D1_BITMAP_PROPERTIES1 {
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                },
-                dpiX: 96.0,
-                dpiY: 96.0,
-                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-                colorContext: std::mem::ManuallyDrop::new(None),
-            };
-            let target_bmp = self
-                .d2d_ctx
-                .CreateBitmapFromDxgiSurface(&dxgi_surf, Some(&bp))
-                .ok()?;
-            let rt: ID2D1RenderTarget = self.d2d_ctx.cast().ok()?;
-            let brush = rt
-                .CreateSolidColorBrush(
-                    &D2D1_COLOR_F {
-                        r: 1.0,
-                        g: 1.0,
-                        b: 1.0,
-                        a: 1.0,
-                    },
-                    None,
-                )
-                .ok()?;
-
+            // Ensure D3D11 doesn't still hold the swapchain RTV bound while D2D renders to stage_tex
+            d3d.ctx.OMSetRenderTargets(None, None);
             self.d2d_ctx.SetTarget(&target_bmp);
             self.d2d_ctx.BeginDraw();
             self.d2d_ctx.Clear(Some(&D2D1_COLOR_F {
@@ -236,11 +328,25 @@ impl FlyGlyphAtlas {
                     y: (tex_h as f32 - 600.0) * 0.5,
                 },
                 &layout,
-                &brush,
+                &self.white_brush,
                 D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
             );
-            let _ = self.d2d_ctx.EndDraw(None, None);
+            let end_res = self.d2d_ctx.EndDraw(None, None);
             self.d2d_ctx.SetTarget(None);
+            if end_res.is_err() {
+                return None;
+            }
+
+            let src_box = D3D11_BOX {
+                left: 0,
+                top: 0,
+                front: 0,
+                right: tex_w,
+                bottom: tex_h,
+                back: 1,
+            };
+            d3d.ctx
+                .CopySubresourceRegion(&mip_tex, 0, 0, 0, 0, &stage_tex, 0, Some(&src_box));
 
             let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -254,7 +360,7 @@ impl FlyGlyphAtlas {
             };
             let mut srv = None;
             d3d.device
-                .CreateShaderResourceView(&tex, Some(&srv_desc), Some(&mut srv))
+                .CreateShaderResourceView(&mip_tex, Some(&srv_desc), Some(&mut srv))
                 .ok()?;
             let srv = srv?;
             d3d.ctx.GenerateMips(&srv);

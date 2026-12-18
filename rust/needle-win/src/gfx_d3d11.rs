@@ -1,28 +1,29 @@
-use crate::win_state::RgbaImage;
+use crate::win_state::{log_diag, RgbaImage};
 use needle_core::types::{BeatGlowStyle, ColorPalette, GlowMotion, LiveSceneKind};
 use windows::core::{Interface, PCSTR};
 use windows::Win32::Foundation::{BOOL, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::D3D11_SRV_DIMENSION_TEXTURE2D;
 use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
-    D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
+    D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext,
-    ID3D11InputLayout, ID3D11PixelShader, ID3D11RasterizerState, ID3D11RenderTargetView,
-    ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
-    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_INDEX_BUFFER, D3D11_BIND_RENDER_TARGET,
-    D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_VERTEX_BUFFER, D3D11_BLEND_DESC,
+    ID3D11InputLayout, ID3D11Multithread, ID3D11PixelShader, ID3D11RasterizerState,
+    ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
+    ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_INDEX_BUFFER,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_VERTEX_BUFFER,
+    D3D11_BLEND_BLEND_FACTOR, D3D11_BLEND_DESC, D3D11_BLEND_INV_BLEND_FACTOR,
     D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_COLOR_WRITE_ENABLE_ALL,
     D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_CULL_NONE, D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_INPUT_ELEMENT_DESC,
-    D3D11_INPUT_PER_VERTEX_DATA, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_WRITE_DISCARD,
-    D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC, D3D11_RESOURCE_MISC_GENERATE_MIPS,
-    D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_SHADER_RESOURCE_VIEW_DESC,
-    D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_SUBRESOURCE_DATA, D3D11_TEX2D_SRV,
-    D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_BORDER, D3D11_TEXTURE_ADDRESS_CLAMP,
-    D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_CULL_NONE, D3D11_FILL_SOLID,
+    D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_INPUT_ELEMENT_DESC, D3D11_INPUT_PER_VERTEX_DATA,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_WRITE_DISCARD, D3D11_RASTERIZER_DESC,
+    D3D11_RENDER_TARGET_BLEND_DESC, D3D11_RESOURCE_MISC_GENERATE_MIPS, D3D11_SAMPLER_DESC,
+    D3D11_SDK_VERSION, D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0,
+    D3D11_SUBRESOURCE_DATA, D3D11_TEX2D_SRV, D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_BORDER,
+    D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT,
 };
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
@@ -62,7 +63,7 @@ pub struct LiveUniforms {
     pub glow_master_alpha: f32,
     pub notch_width: f32,
     pub notch_height: f32,
-    pub _pad_live: f32,
+    pub max_glow_dist: f32,
     pub primary_color: [f32; 4],
     pub secondary_color: [f32; 4],
     pub accent_color: [f32; 4],
@@ -154,6 +155,7 @@ pub struct D3dContext {
 
     pub vs_cover: ID3D11VertexShader,
     pub ps_cover_glass: ID3D11PixelShader,
+    pub ps_video_wallpaper: ID3D11PixelShader,
 
     pub vs_egui: ID3D11VertexShader,
     pub ps_egui: ID3D11PixelShader,
@@ -161,6 +163,7 @@ pub struct D3dContext {
 
     pub blend_premul: ID3D11BlendState,
     pub blend_opaque: ID3D11BlendState,
+    pub blend_factor: ID3D11BlendState,
     pub samp_clamp: ID3D11SamplerState,
     pub samp_border_zero: ID3D11SamplerState,
     pub raster_nocull: ID3D11RasterizerState,
@@ -174,25 +177,74 @@ pub struct D3dContext {
     pub artwork_ver: u64,
 }
 
+const _: () = {
+    assert!(std::mem::size_of::<LiveUniforms>() == 160);
+    assert!(std::mem::size_of::<LyricsUniforms>() <= 160);
+    assert!(std::mem::size_of::<FlyWordUniforms>() == 160);
+    assert!(std::mem::size_of::<CoverGlassUniforms>() == 32);
+    assert!(std::mem::size_of::<EguiConstants>() == 16);
+};
+
 impl D3dContext {
     pub fn new() -> windows::core::Result<Self> {
         unsafe {
             let mut device = None;
             let mut ctx = None;
             let levels = [D3D_FEATURE_LEVEL_11_0];
-            D3D11CreateDevice(
+            let mut driver_used = "hardware-video";
+            if D3D11CreateDevice(
                 None,
                 D3D_DRIVER_TYPE_HARDWARE,
                 None,
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
                 Some(&levels),
                 D3D11_SDK_VERSION,
                 Some(&mut device),
                 None,
                 Some(&mut ctx),
-            )?;
+            )
+            .is_err()
+            {
+                driver_used = "hardware";
+                if let Err(hw_err) = D3D11CreateDevice(
+                    None,
+                    D3D_DRIVER_TYPE_HARDWARE,
+                    None,
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    Some(&levels),
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut ctx),
+                ) {
+                    log_diag(&format!(
+                        "D3D11 hardware device unavailable ({hw_err}), trying WARP fallback"
+                    ));
+                    driver_used = "warp";
+                    D3D11CreateDevice(
+                        None,
+                        D3D_DRIVER_TYPE_WARP,
+                        None,
+                        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                        Some(&levels),
+                        D3D11_SDK_VERSION,
+                        Some(&mut device),
+                        None,
+                        Some(&mut ctx),
+                    )?;
+                }
+            }
             let device = device.unwrap();
             let ctx = ctx.unwrap();
+            let mt_ok = if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+                let _ = mt.SetMultithreadProtected(true);
+                true
+            } else {
+                false
+            };
+            log_diag(&format!(
+                "D3D11 initialized ({driver_used}, multithread={mt_ok})"
+            ));
             let dxgi_dev: IDXGIDevice = device.cast()?;
             let adapter = dxgi_dev.GetAdapter()?;
             let factory2: IDXGIFactory2 = adapter.GetParent()?;
@@ -217,6 +269,7 @@ impl D3dContext {
 
             let (vs_cov_bc, _) = compile_hlsl(cov_src, "vs_cover", "vs_5_0")?;
             let (ps_cov_bc, _) = compile_hlsl(cov_src, "ps_cover_glass", "ps_5_0")?;
+            let (ps_vid_bc, _) = compile_hlsl(cov_src, "ps_video_wallpaper", "ps_5_0")?;
 
             let (vs_eg_bc, _) = compile_hlsl(egui_src, "vs_egui", "vs_5_0")?;
             let (ps_eg_bc, _) = compile_hlsl(egui_src, "ps_egui", "ps_5_0")?;
@@ -244,6 +297,8 @@ impl D3dContext {
             device.CreateVertexShader(&vs_cov_bc, None, Some(&mut vs_cover))?;
             let mut ps_cover_glass = None;
             device.CreatePixelShader(&ps_cov_bc, None, Some(&mut ps_cover_glass))?;
+            let mut ps_video_wallpaper = None;
+            device.CreatePixelShader(&ps_vid_bc, None, Some(&mut ps_video_wallpaper))?;
 
             let mut vs_egui = None;
             device.CreateVertexShader(&vs_eg_bc, None, Some(&mut vs_egui))?;
@@ -287,6 +342,7 @@ impl D3dContext {
 
             let blend_premul = create_blend(&device, true)?;
             let blend_opaque = create_blend(&device, false)?;
+            let blend_factor = create_factor_blend(&device)?;
             let samp_clamp = create_sampler(&device, D3D11_TEXTURE_ADDRESS_CLAMP)?;
             let samp_border_zero = create_sampler(&device, D3D11_TEXTURE_ADDRESS_BORDER)?;
             let raster_nocull = create_raster(&device, false)?;
@@ -320,11 +376,13 @@ impl D3dContext {
                 ps_fly_word: ps_fly_word.unwrap(),
                 vs_cover: vs_cover.unwrap(),
                 ps_cover_glass: ps_cover_glass.unwrap(),
+                ps_video_wallpaper: ps_video_wallpaper.unwrap(),
                 vs_egui: vs_egui.unwrap(),
                 ps_egui: ps_egui.unwrap(),
                 egui_layout: egui_layout.unwrap(),
                 blend_premul,
                 blend_opaque,
+                blend_factor,
                 samp_clamp,
                 samp_border_zero,
                 raster_nocull,
@@ -374,6 +432,34 @@ impl D3dContext {
         premultiplied: bool,
         clear_first: bool,
     ) {
+        self.draw_fullscreen_quad_blended(
+            rtv,
+            w,
+            h,
+            vs,
+            ps,
+            cb,
+            srv,
+            None,
+            premultiplied,
+            clear_first,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_fullscreen_quad_blended(
+        &self,
+        rtv: &ID3D11RenderTargetView,
+        w: u32,
+        h: u32,
+        vs: &ID3D11VertexShader,
+        ps: &ID3D11PixelShader,
+        cb: &ID3D11Buffer,
+        srv: Option<&ID3D11ShaderResourceView>,
+        factor_alpha: Option<f32>,
+        premultiplied: bool,
+        clear_first: bool,
+    ) {
         unsafe {
             let vp = D3D11_VIEWPORT {
                 TopLeftX: 0.0,
@@ -390,15 +476,21 @@ impl D3dContext {
             }
             self.ctx.RSSetViewports(Some(&[vp]));
             self.ctx.RSSetState(&self.raster_nocull);
-            self.ctx.OMSetBlendState(
-                if premultiplied {
-                    &self.blend_premul
-                } else {
-                    &self.blend_opaque
-                },
-                None,
-                0xFFFF_FFFF,
-            );
+            if let Some(a) = factor_alpha {
+                let f = a.clamp(0.0, 1.0);
+                self.ctx
+                    .OMSetBlendState(&self.blend_factor, Some(&[f, f, f, f]), 0xFFFF_FFFF);
+            } else {
+                self.ctx.OMSetBlendState(
+                    if premultiplied {
+                        &self.blend_premul
+                    } else {
+                        &self.blend_opaque
+                    },
+                    None,
+                    0xFFFF_FFFF,
+                );
+            }
             self.ctx.IASetInputLayout(None);
             self.ctx
                 .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
@@ -563,6 +655,7 @@ impl CompWindowSurface {
 }
 
 pub struct OffscreenTarget {
+    pub tex: ID3D11Texture2D,
     pub rtv: ID3D11RenderTargetView,
     pub srv: ID3D11ShaderResourceView,
     pub width: u32,
@@ -598,6 +691,7 @@ impl OffscreenTarget {
             d3d.device
                 .CreateShaderResourceView(&tex, None, Some(&mut srv))?;
             Ok(Self {
+                tex,
                 rtv: rtv.unwrap(),
                 srv: srv.unwrap(),
                 width: w,
@@ -871,6 +965,7 @@ fn compile_hlsl(src: &str, entry: &str, target: &str) -> windows::core::Result<(
                 })
                 .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
                 .unwrap_or_default();
+            log_diag(&format!("HLSL compile error ({entry}): {msg}"));
             eprintln!("HLSL compile error ({entry}): {msg}");
             return Err(e);
         }
@@ -890,6 +985,23 @@ unsafe fn create_blend(
         BlendEnable: BOOL(if premul { 1 } else { 0 }),
         SrcBlend: D3D11_BLEND_ONE,
         DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
+        BlendOp: D3D11_BLEND_OP_ADD,
+        SrcBlendAlpha: D3D11_BLEND_ONE,
+        DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,
+        BlendOpAlpha: D3D11_BLEND_OP_ADD,
+        RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+    };
+    let mut out = None;
+    device.CreateBlendState(&desc, Some(&mut out))?;
+    Ok(out.unwrap())
+}
+
+unsafe fn create_factor_blend(device: &ID3D11Device) -> windows::core::Result<ID3D11BlendState> {
+    let mut desc = D3D11_BLEND_DESC::default();
+    desc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+        BlendEnable: BOOL(1),
+        SrcBlend: D3D11_BLEND_BLEND_FACTOR,
+        DestBlend: D3D11_BLEND_INV_BLEND_FACTOR,
         BlendOp: D3D11_BLEND_OP_ADD,
         SrcBlendAlpha: D3D11_BLEND_ONE,
         DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,

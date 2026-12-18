@@ -1,14 +1,15 @@
 use crate::apple_ui::{
     apple_icon_circle_btn, apple_pill_button, apply_apple_theme, draw_icon, draw_mini_waveform,
-    draw_notch_capsule_shape, font_regular, font_semibold, VectorIcon, APPLE_PINK,
+    draw_notch_capsule_shape, font_regular, font_semibold, glass_rgba, glass_white, VectorIcon,
+    APPLE_PINK,
 };
 use crate::gfx_d3d11::{
     glow_motion_index, glow_style_index, palette_floats, CompWindowSurface, D3dContext,
-    EguiRendererDx11, LiveUniforms,
+    EguiRendererDx11, LiveUniforms, OffscreenTarget,
 };
 use crate::lyrics_stage::{configure_egui_fonts, LyricsStageRenderer};
 use crate::shared::{compute_simulated_notch_metrics, MonitorMetrics};
-use crate::win_state::{MediaCommand, SharedState};
+use crate::win_state::{log_diag, MediaCommand, SharedState};
 use needle_core::geometry::{compute_island_layout, DisplayGeometryInput};
 use needle_core::lyrics::compute_lyric_frame;
 use needle_core::types::{
@@ -16,14 +17,22 @@ use needle_core::types::{
 };
 use std::time::Instant;
 use windows::core::HSTRING;
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Graphics::Direct3D11::{
+    ID3D11Texture2D, D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+};
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
     DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE,
 };
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayMonitors,
+    GetMonitorInfoW, ScreenToClient, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, HMONITOR,
+    MONITORINFO,
 };
 use windows::Win32::UI::Controls::MARGINS;
 
@@ -31,11 +40,14 @@ const MONITORINFOF_PRIMARY: u32 = 1;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, EnumWindows, FindWindowExW, FindWindowW, GetWindowLongPtrW,
-    SendMessageTimeoutW, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE,
-    HWND_BOTTOM, HWND_TOPMOST, SMTO_NORMAL, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
-    SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DestroyWindow, EnumWindows, FindWindowExW, FindWindowW, GetSystemMetrics,
+    GetWindowLongPtrW, IsWindowVisible, SendMessageTimeoutW, SetForegroundWindow, SetParent,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, UpdateLayeredWindow, GWL_EXSTYLE, GWL_STYLE,
+    HWND_BOTTOM, HWND_TOP, HWND_TOPMOST, SMTO_NORMAL, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, ULW_ALPHA, WINDOW_EX_STYLE, WINDOW_STYLE, WS_CHILD,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 pub fn enumerate_monitors() -> Vec<MonitorMetrics> {
@@ -78,6 +90,50 @@ unsafe extern "system" fn monitor_cb(
             dpi_scale: 1.0,
             is_primary: (mi.dwFlags & MONITORINFOF_PRIMARY) != 0,
         });
+    }
+    BOOL(1)
+}
+
+pub fn primary_work_area() -> RECT {
+    let mons = enumerate_monitors();
+    let pri = mons
+        .iter()
+        .copied()
+        .find(|m| m.is_primary)
+        .unwrap_or(MonitorMetrics {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            dpi_scale: 1.0,
+            is_primary: true,
+        });
+    unsafe {
+        let mut work = RECT {
+            left: pri.x,
+            top: pri.y,
+            right: pri.x + pri.width,
+            bottom: pri.y + pri.height,
+        };
+        let ptr = &mut work as *mut RECT as isize;
+        let _ = EnumDisplayMonitors(HDC::default(), None, Some(work_area_cb), LPARAM(ptr));
+        work
+    }
+}
+
+unsafe extern "system" fn work_area_cb(
+    hmon: HMONITOR,
+    _hdc: HDC,
+    _rect: *mut RECT,
+    data: LPARAM,
+) -> BOOL {
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if GetMonitorInfoW(hmon, &mut mi).as_bool() && (mi.dwFlags & MONITORINFOF_PRIMARY) != 0 {
+        *(data.0 as *mut RECT) = mi.rcWork;
+        return BOOL(0);
     }
     BOOL(1)
 }
@@ -128,17 +184,24 @@ pub fn apply_dark_glass_backdrop(hwnd: HWND) {
     }
 }
 
-/// Discovers Windows `WorkerW` behind desktop icons (`SHELLDLL_DefView`) across Windows 10/11.
-pub fn find_desktop_worker_w() -> Option<HWND> {
+#[derive(Clone, Copy)]
+pub struct DesktopHost {
+    pub parent: HWND,
+    pub insert_after: HWND,
+}
+
+/// Discovers the desktop wallpaper host behind desktop icons (`SHELLDLL_DefView`) across Windows 10 and Windows 11 24H2+.
+pub fn find_desktop_host() -> Option<DesktopHost> {
     unsafe {
         let cls = HSTRING::from("Progman");
         let progman = FindWindowW(&cls, None).ok()?;
         let mut _res = 0usize;
+        // Standard Win10 + Win11 24H2 message to ensure WorkerW wallpaper layer exists
         let _ = SendMessageTimeoutW(
             progman,
             0x052C,
-            WPARAM(0),
-            LPARAM(0),
+            WPARAM(0x0D),
+            LPARAM(0x01),
             SMTO_NORMAL,
             600,
             Some(&mut _res),
@@ -148,16 +211,48 @@ pub fn find_desktop_worker_w() -> Option<HWND> {
         let ptr = &mut worker as *mut HWND as isize;
         let _ = EnumWindows(Some(find_worker_cb), LPARAM(ptr));
         if !worker.is_invalid() && !worker.0.is_null() {
-            return Some(worker);
+            return Some(DesktopHost {
+                parent: worker,
+                insert_after: HWND_TOP,
+            });
         }
-        // Windows 11 24H2 places WorkerW as child of Progman
-        let wk = HSTRING::from("WorkerW");
-        if let Ok(child) = FindWindowExW(progman, HWND::default(), &wk, None) {
-            if !child.0.is_null() {
-                return Some(child);
+
+        // Fallback trigger used by some Windows builds
+        let _ = SendMessageTimeoutW(
+            progman,
+            0x052C,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_NORMAL,
+            600,
+            Some(&mut _res),
+        );
+        let _ = EnumWindows(Some(find_worker_cb), LPARAM(ptr));
+        if !worker.is_invalid() && !worker.0.is_null() {
+            return Some(DesktopHost {
+                parent: worker,
+                insert_after: HWND_TOP,
+            });
+        }
+
+        // Windows 11 24H2 / 25H2 ("Raised Desktop"):
+        // SHELLDLL_DefView and WorkerW are sibling children directly under Progman.
+        // Parenting under Progman immediately behind SHELLDLL_DefView places our canvas
+        // above the wallpaper WorkerW and below desktop icons!
+        let shell_name = HSTRING::from("SHELLDLL_DefView");
+        if let Ok(def_view) = FindWindowExW(progman, HWND::default(), &shell_name, None) {
+            if !def_view.0.is_null() {
+                return Some(DesktopHost {
+                    parent: progman,
+                    insert_after: def_view,
+                });
             }
         }
-        Some(progman)
+
+        Some(DesktopHost {
+            parent: progman,
+            insert_after: HWND_TOP,
+        })
     }
 }
 
@@ -180,10 +275,11 @@ unsafe extern "system" fn find_worker_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
 
 pub struct DesktopOverlayWindow {
     pub hwnd: HWND,
-    pub surface: CompWindowSurface,
+    pub surface: Option<CompWindowSurface>,
     pub attached_to_worker: bool,
     pub current_layer: DesktopLayerMode,
     pub monitor: MonitorMetrics,
+    pub visible: bool,
 }
 
 impl DesktopOverlayWindow {
@@ -196,81 +292,180 @@ impl DesktopOverlayWindow {
         unsafe {
             let cls = HSTRING::from(class_name);
             let title = HSTRING::from("Lyricis Desktop Canvas");
-            let ex = WS_EX_TOOLWINDOW
-                | WS_EX_NOACTIVATE
-                | WS_EX_TRANSPARENT
-                | WS_EX_NOREDIRECTIONBITMAP
-                | WS_EX_LAYERED;
+            let ex =
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP;
             let hwnd = CreateWindowExW(
                 ex, &cls, &title, WS_POPUP, mon.x, mon.y, mon.width, mon.height, None, None, None,
                 None,
             )?;
-            let surface = CompWindowSurface::new(d3d, hwnd, mon.width as u32, mon.height as u32)?;
+            let surface = Some(CompWindowSurface::new(
+                d3d,
+                hwnd,
+                mon.width as u32,
+                mon.height as u32,
+            )?);
             let mut win = Self {
                 hwnd,
                 surface,
                 attached_to_worker: false,
                 current_layer: layer,
                 monitor: mon,
+                visible: false,
             };
-            win.apply_layer(layer);
+            win.apply_layer(d3d, layer);
             Ok(win)
         }
     }
 
-    pub fn apply_layer(&mut self, layer: DesktopLayerMode) {
+    pub fn apply_layer(&mut self, d3d: &D3dContext, layer: DesktopLayerMode) {
         self.current_layer = layer;
         unsafe {
             match layer {
                 DesktopLayerMode::BelowDesktopIcons => {
-                    if let Some(worker) = find_desktop_worker_w() {
-                        let _ = SetParent(self.hwnd, worker);
+                    if let Some(host) = find_desktop_host() {
+                        // Detach existing composition swapchain/target before binding HWND swapchain.
+                        drop(self.surface.take());
+                        let _ = d3d.dcomp.Commit();
+
+                        let cur_ex =
+                            WINDOW_EX_STYLE(GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32);
+                        let child_ex = cur_ex & !WS_EX_NOREDIRECTIONBITMAP;
+                        let _ = SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, child_ex.0 as isize);
+
+                        let cur_style =
+                            WINDOW_STYLE(GetWindowLongPtrW(self.hwnd, GWL_STYLE) as u32);
+                        let child_style = (cur_style & !WS_POPUP) | WS_CHILD;
+                        let _ = SetWindowLongPtrW(self.hwnd, GWL_STYLE, child_style.0 as isize);
+                        let _ = SetParent(self.hwnd, host.parent);
                         self.attached_to_worker = true;
+
+                        let mut pt = POINT {
+                            x: self.monitor.x,
+                            y: self.monitor.y,
+                        };
+                        if !ScreenToClient(host.parent, &mut pt).as_bool() {
+                            pt.x = self.monitor.x - GetSystemMetrics(SM_XVIRTUALSCREEN);
+                            pt.y = self.monitor.y - GetSystemMetrics(SM_YVIRTUALSCREEN);
+                        }
                         let _ = SetWindowPos(
                             self.hwnd,
-                            HWND::default(),
-                            0,
-                            0,
+                            host.insert_after,
+                            pt.x,
+                            pt.y,
                             self.monitor.width,
                             self.monitor.height,
-                            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                            SWP_NOACTIVATE | SWP_FRAMECHANGED,
                         );
+                        match CompWindowSurface::new_hwnd(
+                            d3d,
+                            self.hwnd,
+                            self.monitor.width as u32,
+                            self.monitor.height as u32,
+                        ) {
+                            Ok(new_surf) => {
+                                self.surface = Some(new_surf);
+                                log_diag(&format!(
+                                    "DesktopOverlay attached BelowDesktopIcons parent=0x{:X} after=0x{:X} pos=({}, {}) size={}x{} swapchain=HWND OK",
+                                    host.parent.0 as usize,
+                                    host.insert_after.0 as usize,
+                                    pt.x,
+                                    pt.y,
+                                    self.monitor.width,
+                                    self.monitor.height
+                                ));
+                            }
+                            Err(e) => {
+                                log_diag(&format!(
+                                    "DesktopOverlay BelowDesktopIcons CreateSwapChainForHwnd failed ({e}); restoring DComp"
+                                ));
+                                let _ = SetWindowLongPtrW(
+                                    self.hwnd,
+                                    GWL_EXSTYLE,
+                                    (child_ex | WS_EX_NOREDIRECTIONBITMAP).0 as isize,
+                                );
+                                if let Ok(fallback) = CompWindowSurface::new(
+                                    d3d,
+                                    self.hwnd,
+                                    self.monitor.width as u32,
+                                    self.monitor.height as u32,
+                                ) {
+                                    self.surface = Some(fallback);
+                                }
+                            }
+                        }
                         return;
                     }
-                    let _ = SetParent(self.hwnd, HWND::default());
-                    self.attached_to_worker = false;
-                    let _ = SetWindowPos(
-                        self.hwnd,
-                        HWND_BOTTOM,
-                        self.monitor.x,
-                        self.monitor.y,
-                        self.monitor.width,
-                        self.monitor.height,
-                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                    );
                 }
-                DesktopLayerMode::AboveDesktopIcons => {
-                    if self.attached_to_worker {
-                        let _ = SetParent(self.hwnd, HWND::default());
-                        self.attached_to_worker = false;
+                DesktopLayerMode::AboveDesktopIcons => {}
+            }
+
+            if self.attached_to_worker || self.surface.is_none() {
+                drop(self.surface.take());
+                let _ = SetParent(self.hwnd, HWND::default());
+                let cur_style = WINDOW_STYLE(GetWindowLongPtrW(self.hwnd, GWL_STYLE) as u32);
+                let top_style = (cur_style & !WS_CHILD) | WS_POPUP;
+                let _ = SetWindowLongPtrW(self.hwnd, GWL_STYLE, top_style.0 as isize);
+                let cur_ex = WINDOW_EX_STYLE(GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32);
+                let top_ex = cur_ex | WS_EX_NOREDIRECTIONBITMAP;
+                let _ = SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, top_ex.0 as isize);
+                self.attached_to_worker = false;
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    HWND_BOTTOM,
+                    self.monitor.x,
+                    self.monitor.y,
+                    self.monitor.width,
+                    self.monitor.height,
+                    SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+                match CompWindowSurface::new(
+                    d3d,
+                    self.hwnd,
+                    self.monitor.width as u32,
+                    self.monitor.height as u32,
+                ) {
+                    Ok(new_surf) => {
+                        self.surface = Some(new_surf);
+                        log_diag("DesktopOverlay restored AboveDesktopIcons (DComp)");
                     }
-                    let _ = SetWindowPos(
-                        self.hwnd,
-                        HWND_BOTTOM,
-                        self.monitor.x,
-                        self.monitor.y,
-                        self.monitor.width,
-                        self.monitor.height,
-                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                    );
+                    Err(e) => {
+                        log_diag(&format!(
+                            "DesktopOverlay AboveDesktopIcons surface failed: {e}"
+                        ));
+                    }
                 }
+            } else {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    HWND_BOTTOM,
+                    self.monitor.x,
+                    self.monitor.y,
+                    self.monitor.width,
+                    self.monitor.height,
+                    SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
             }
         }
     }
 
-    pub fn set_visible(&self, visible: bool) {
+    pub fn set_visible(&mut self, visible: bool) {
+        if self.visible == visible {
+            return;
+        }
+        self.visible = visible;
         unsafe {
             let _ = ShowWindow(self.hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+            if visible && !self.attached_to_worker {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    HWND_BOTTOM,
+                    self.monitor.x,
+                    self.monitor.y,
+                    self.monitor.width,
+                    self.monitor.height,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            }
         }
     }
 
@@ -281,12 +476,138 @@ impl DesktopOverlayWindow {
     }
 }
 
+struct GlowStrip {
+    hwnd: HWND,
+    rel_x: u32,
+    rel_y: u32,
+    abs_x: i32,
+    abs_y: i32,
+    w: u32,
+    h: u32,
+    hdc: HDC,
+    hbmp: HBITMAP,
+    old_bmp: HGDIOBJ,
+    bits: *mut u8,
+    staging: [ID3D11Texture2D; 2],
+    ready: [bool; 2],
+}
+
+impl Drop for GlowStrip {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.hdc.0.is_null() {
+                if !self.old_bmp.0.is_null() {
+                    let _ = SelectObject(self.hdc, self.old_bmp);
+                }
+                if !self.hbmp.0.is_null() {
+                    let _ = DeleteObject(HGDIOBJ(self.hbmp.0));
+                }
+                let _ = DeleteDC(self.hdc);
+            }
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+impl GlowStrip {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        d3d: &D3dContext,
+        class_name: &str,
+        mon: MonitorMetrics,
+        rel_x: u32,
+        rel_y: u32,
+        w: u32,
+        h: u32,
+    ) -> windows::core::Result<Self> {
+        let w = w.max(2);
+        let h = h.max(2);
+        let abs_x = mon.x + rel_x as i32;
+        let abs_y = mon.y + rel_y as i32;
+        unsafe {
+            let cls = HSTRING::from(class_name);
+            let title = HSTRING::from("Lyricis Ambient Glow");
+            // Standard WS_EX_LAYERED | WS_EX_TRANSPARENT (without WS_EX_NOREDIRECTIONBITMAP)
+            // updated via UpdateLayeredWindow gives 100% OS-wide cross-process click-through.
+            let ex = WS_EX_TOOLWINDOW
+                | WS_EX_NOACTIVATE
+                | WS_EX_LAYERED
+                | WS_EX_TRANSPARENT
+                | WS_EX_TOPMOST;
+            let hwnd = CreateWindowExW(
+                ex, &cls, &title, WS_POPUP, abs_x, abs_y, w as i32, h as i32, None, None, None,
+                None,
+            )?;
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                abs_x,
+                abs_y,
+                w as i32,
+                h as i32,
+                SWP_NOACTIVATE,
+            );
+            let hdc = CreateCompatibleDC(HDC::default());
+            let mut bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w as i32,
+                    biHeight: -(h as i32), // top-down DIB matching DX11 row layout
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let hbmp = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)?;
+            let old_bmp = SelectObject(hdc, HGDIOBJ(hbmp.0));
+
+            let sdesc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                ..Default::default()
+            };
+            let mut t0 = None;
+            let mut t1 = None;
+            d3d.device.CreateTexture2D(&sdesc, None, Some(&mut t0))?;
+            d3d.device.CreateTexture2D(&sdesc, None, Some(&mut t1))?;
+            Ok(Self {
+                hwnd,
+                rel_x,
+                rel_y,
+                abs_x,
+                abs_y,
+                w,
+                h,
+                hdc,
+                hbmp,
+                old_bmp,
+                bits: bits_ptr as *mut u8,
+                staging: [t0.unwrap(), t1.unwrap()],
+                ready: [false, false],
+            })
+        }
+    }
+}
+
 pub struct AmbientGlowWindow {
-    pub hwnd: HWND,
-    pub surface: CompWindowSurface,
+    glow_rt: OffscreenTarget,
+    strips: Vec<GlowStrip>,
     pub monitor: MonitorMetrics,
     pub visible: bool,
     started_at: Instant,
+    frame_idx: usize,
 }
 
 impl AmbientGlowWindow {
@@ -295,37 +616,50 @@ impl AmbientGlowWindow {
         class_name: &str,
         mon: MonitorMetrics,
     ) -> windows::core::Result<Self> {
-        unsafe {
-            let cls = HSTRING::from(class_name);
-            let title = HSTRING::from("Lyricis Ambient Glow");
-            let ex = WS_EX_TOOLWINDOW
-                | WS_EX_NOACTIVATE
-                | WS_EX_TRANSPARENT
-                | WS_EX_TOPMOST
-                | WS_EX_NOREDIRECTIONBITMAP
-                | WS_EX_LAYERED;
-            let hwnd = CreateWindowExW(
-                ex, &cls, &title, WS_POPUP, mon.x, mon.y, mon.width, mon.height, None, None, None,
-                None,
-            )?;
-            let surface = CompWindowSurface::new(d3d, hwnd, mon.width as u32, mon.height as u32)?;
-            let _ = SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                mon.x,
-                mon.y,
-                mon.width,
-                mon.height,
-                SWP_NOACTIVATE,
-            );
-            Ok(Self {
-                hwnd,
-                surface,
-                monitor: mon,
-                visible: false,
-                started_at: Instant::now(),
-            })
+        let mw = (mon.width.max(8)) as u32;
+        let mh = (mon.height.max(8)) as u32;
+        let dpi = mon.dpi_scale.max(1.0);
+        let glow_rt = OffscreenTarget::new(d3d, mw, mh)?;
+
+        let top_h = ((204.0 * dpi).round() as u32).clamp(112, (mh / 2).max(112));
+        let bot_h = ((156.0 * dpi).round() as u32).clamp(96, (mh / 3).max(96));
+        let side_w = ((156.0 * dpi).round() as u32).clamp(96, (mw / 4).max(96));
+        let mid_h = mh.saturating_sub(top_h + bot_h).max(2);
+
+        let mut strips = Vec::with_capacity(4);
+        strips.push(GlowStrip::new(d3d, class_name, mon, 0, 0, mw, top_h)?);
+        strips.push(GlowStrip::new(
+            d3d,
+            class_name,
+            mon,
+            0,
+            mh.saturating_sub(bot_h),
+            mw,
+            bot_h,
+        )?);
+        if mh > top_h + bot_h {
+            strips.push(GlowStrip::new(
+                d3d, class_name, mon, 0, top_h, side_w, mid_h,
+            )?);
+            strips.push(GlowStrip::new(
+                d3d,
+                class_name,
+                mon,
+                mw.saturating_sub(side_w),
+                top_h,
+                side_w,
+                mid_h,
+            )?);
         }
+
+        Ok(Self {
+            glow_rt,
+            strips,
+            monitor: mon,
+            visible: false,
+            started_at: Instant::now(),
+            frame_idx: 0,
+        })
     }
 
     pub fn render(&mut self, d3d: &D3dContext, st: &crate::win_state::AppState) {
@@ -333,7 +667,9 @@ impl AmbientGlowWindow {
         if alpha <= 0.004 || !st.settings.beat_glow {
             if self.visible {
                 unsafe {
-                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                    for s in &self.strips {
+                        let _ = ShowWindow(s.hwnd, SW_HIDE);
+                    }
                 }
                 self.visible = false;
             }
@@ -341,15 +677,14 @@ impl AmbientGlowWindow {
         }
         if !self.visible {
             unsafe {
-                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                for s in &self.strips {
+                    let _ = ShowWindow(s.hwnd, SW_SHOWNOACTIVATE);
+                }
             }
             self.visible = true;
         }
-        let Some(rtv) = self.surface.rtv_ref() else {
-            return;
-        };
-        let w = self.surface.width as f32;
-        let h = self.surface.height as f32;
+        let w = self.glow_rt.width as f32;
+        let h = self.glow_rt.height as f32;
         let (c1, c2, c3, c4) = if st.settings.glow_own_colors {
             (
                 crate::control_panel::hex_to_f4(st.settings.glow_first_rgb),
@@ -360,7 +695,7 @@ impl AmbientGlowWindow {
         } else {
             palette_floats(&st.palette)
         };
-        let dpi = window_dpi_scale(self.hwnd);
+        let dpi = self.monitor.dpi_scale.max(1.0);
         let (nw, nh) = compute_simulated_notch_metrics(&st.settings, w / dpi);
         let s = &st.settings;
         let u = LiveUniforms {
@@ -402,7 +737,7 @@ impl AmbientGlowWindow {
             glow_master_alpha: alpha,
             notch_width: nw * dpi,
             notch_height: nh * dpi,
-            _pad_live: 0.0,
+            max_glow_dist: 148.0 * dpi,
             primary_color: c1,
             secondary_color: c2,
             accent_color: c3,
@@ -410,9 +745,9 @@ impl AmbientGlowWindow {
         };
         d3d.update_cb(&d3d.cb_160, &u);
         d3d.draw_fullscreen_quad(
-            rtv,
-            self.surface.width,
-            self.surface.height,
+            &self.glow_rt.rtv,
+            self.glow_rt.width,
+            self.glow_rt.height,
             &d3d.vs_fullscreen,
             &d3d.ps_glow_rim,
             &d3d.cb_160,
@@ -420,12 +755,104 @@ impl AmbientGlowWindow {
             false,
             true,
         );
-        self.surface.present();
+
+        let write_i = self.frame_idx & 1;
+        self.frame_idx = self.frame_idx.wrapping_add(1);
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        let pt_src = POINT { x: 0, y: 0 };
+
+        unsafe {
+            for strip in &mut self.strips {
+                let src_box = D3D11_BOX {
+                    left: strip.rel_x,
+                    top: strip.rel_y,
+                    front: 0,
+                    right: strip.rel_x + strip.w,
+                    bottom: strip.rel_y + strip.h,
+                    back: 1,
+                };
+                d3d.ctx.CopySubresourceRegion(
+                    &strip.staging[write_i],
+                    0,
+                    0,
+                    0,
+                    0,
+                    &self.glow_rt.tex,
+                    0,
+                    Some(&src_box),
+                );
+                strip.ready[write_i] = true;
+                let read_i = if strip.ready[1 - write_i] {
+                    1 - write_i
+                } else {
+                    write_i
+                };
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                if d3d
+                    .ctx
+                    .Map(
+                        &strip.staging[read_i],
+                        0,
+                        D3D11_MAP_READ,
+                        0,
+                        Some(&mut mapped),
+                    )
+                    .is_ok()
+                {
+                    let row_bytes = (strip.w * 4) as usize;
+                    if !strip.bits.is_null() {
+                        if mapped.RowPitch as usize == row_bytes {
+                            std::ptr::copy_nonoverlapping(
+                                mapped.pData as *const u8,
+                                strip.bits,
+                                row_bytes * strip.h as usize,
+                            );
+                        } else {
+                            let src = mapped.pData as *const u8;
+                            for row in 0..strip.h as usize {
+                                std::ptr::copy_nonoverlapping(
+                                    src.add(row * mapped.RowPitch as usize),
+                                    strip.bits.add(row * row_bytes),
+                                    row_bytes,
+                                );
+                            }
+                        }
+                    }
+                    d3d.ctx.Unmap(&strip.staging[read_i], 0);
+                    let pt_dst = POINT {
+                        x: strip.abs_x,
+                        y: strip.abs_y,
+                    };
+                    let sz = SIZE {
+                        cx: strip.w as i32,
+                        cy: strip.h as i32,
+                    };
+                    let _ = UpdateLayeredWindow(
+                        strip.hwnd,
+                        None,
+                        Some(&pt_dst),
+                        Some(&sz),
+                        strip.hdc,
+                        Some(&pt_src),
+                        COLORREF(0),
+                        Some(&blend),
+                        ULW_ALPHA,
+                    );
+                }
+            }
+        }
     }
 
     pub fn destroy(&self) {
         unsafe {
-            let _ = DestroyWindow(self.hwnd);
+            for s in &self.strips {
+                let _ = DestroyWindow(s.hwnd);
+            }
         }
     }
 }
@@ -481,7 +908,7 @@ impl TopIslandWindow {
                 art_tex: None,
                 art_ver: 0,
                 started_at: Instant::now(),
-                visible: true,
+                visible: false,
                 last_panel: (mon.x + (mon.width - 260) / 2, mon.y, 260, 54),
             })
         }
@@ -660,16 +1087,11 @@ impl TopIslandWindow {
             );
             let (bg, border_col) = if look == IslandLook::Glass {
                 (
-                    egui::Color32::from_rgba_unmultiplied(
-                        18,
-                        18,
-                        22,
-                        ((0.55 + tint * 0.35) * 255.0) as u8,
-                    ),
-                    egui::Color32::from_white_alpha(52),
+                    glass_rgba(20, 20, 26, ((0.62 + tint * 0.30) * 255.0) as u8),
+                    glass_white(64),
                 )
             } else {
-                (egui::Color32::BLACK, egui::Color32::from_white_alpha(30))
+                (egui::Color32::from_rgb(8, 8, 12), glass_white(48))
             };
 
             // Paint App-Design-Skills NotchShape backdrop behind Island UI
@@ -766,7 +1188,15 @@ impl TopIslandWindow {
                                     },
                                 );
                             });
-                            if resp.response.interact(egui::Sense::click()).clicked() {
+                            if resp.response.interact(egui::Sense::click()).clicked()
+                                || ui
+                                    .interact(
+                                        inner_rect,
+                                        egui::Id::new("pill_full_click"),
+                                        egui::Sense::click(),
+                                    )
+                                    .clicked()
+                            {
                                 click_toggle_expand = true;
                             }
                         }
@@ -786,17 +1216,9 @@ impl TopIslandWindow {
                                         egui::Sense::click(),
                                     );
                                     if active {
-                                        ui.painter().rect_filled(
-                                            pr,
-                                            11.0,
-                                            egui::Color32::from_white_alpha(48),
-                                        );
+                                        ui.painter().rect_filled(pr, 11.0, glass_white(48));
                                     } else if presp.hovered() {
-                                        ui.painter().rect_filled(
-                                            pr,
-                                            11.0,
-                                            egui::Color32::from_white_alpha(22),
-                                        );
+                                        ui.painter().rect_filled(pr, 11.0, glass_white(24));
                                     }
                                     draw_icon(
                                         ui.painter(),
@@ -1251,7 +1673,8 @@ impl LockPreviewWindow {
             )?;
             let surface =
                 CompWindowSurface::new_hwnd(d3d, hwnd, mon.width as u32, mon.height as u32)?;
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
             let egui_ctx = egui::Context::default();
             configure_egui_fonts(&egui_ctx);
             apply_apple_theme(&egui_ctx);
@@ -1366,9 +1789,9 @@ impl LockPreviewWindow {
                 });
 
             let card_bg = match glass {
-                LockGlass::Liquid => egui::Color32::from_rgba_unmultiplied(28, 26, 36, 178),
-                LockGlass::Frosted => egui::Color32::from_rgba_unmultiplied(45, 45, 55, 202),
-                LockGlass::Dark => egui::Color32::from_rgba_unmultiplied(12, 12, 16, 228),
+                LockGlass::Liquid => glass_rgba(28, 26, 36, 178),
+                LockGlass::Frosted => glass_rgba(45, 45, 55, 202),
+                LockGlass::Dark => glass_rgba(12, 12, 16, 228),
             };
             let card_w = 358.0 * size;
             let bottom_y = -(50.0 + lift * 180.0);
@@ -1557,7 +1980,23 @@ pub fn set_taskbar_visibility(hwnd: HWND, show_in_taskbar: bool) {
             (cur & !windows::Win32::UI::WindowsAndMessaging::WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW
         };
         if next != cur {
+            let was_vis = IsWindowVisible(hwnd).as_bool();
+            if was_vis {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
             let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next.0 as isize);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND::default(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+            if was_vis {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
         }
     }
 }

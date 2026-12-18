@@ -67,30 +67,35 @@ impl LyricsStageRenderer {
         }
 
         // 1. Live Video Wallpaper layer (`IMFMediaEngine` GPU frame)
-        if video_alpha > 0.01 {
-            if let Some(vsrv) = video_srv {
-                let u = CoverGlassUniforms {
-                    resolution: [w_px as f32, h_px as f32],
-                    time: t_now,
-                    blur_amount: 0.0,
-                    brightness: video_alpha * (st.settings.desktop_opacity as f32),
-                    vignette_amount: 0.0,
-                    refraction_strength: 0.0,
-                    _pad0: 0.0,
-                };
-                d3d.update_cb(&d3d.cb_160, &u);
-                d3d.draw_fullscreen_quad(
-                    rtv,
-                    w_px,
-                    h_px,
-                    &d3d.vs_cover,
-                    &d3d.ps_cover_glass,
-                    &d3d.cb_160,
-                    Some(vsrv),
-                    true,
-                    false,
-                );
-            }
+        let desk_op = st.settings.desktop_opacity as f32;
+        let has_vid_frame = video_alpha > 0.01 && video_srv.is_some();
+        if let Some(vsrv) = video_srv.filter(|_| video_alpha > 0.01) {
+            let vid_bright = if alpha > 0.01 {
+                desk_op
+            } else {
+                video_alpha * desk_op
+            };
+            let u = CoverGlassUniforms {
+                resolution: [w_px as f32, h_px as f32],
+                time: t_now,
+                blur_amount: 0.0,
+                brightness: vid_bright,
+                vignette_amount: 0.0,
+                refraction_strength: 0.0,
+                _pad0: 0.0,
+            };
+            d3d.update_cb(&d3d.cb_160, &u);
+            d3d.draw_fullscreen_quad(
+                rtv,
+                w_px,
+                h_px,
+                &d3d.vs_cover,
+                &d3d.ps_video_wallpaper,
+                &d3d.cb_160,
+                Some(vsrv),
+                true,
+                false,
+            );
         }
 
         if alpha <= 0.01 {
@@ -106,7 +111,25 @@ impl LyricsStageRenderer {
             DesktopStyle::Lyrics => st.settings.lyrics_backdrop,
         };
         let elapsed = st.continuous_position_secs();
-        self.render_backdrop(d3d, rtv, w_px, h_px, st, backdrop, t_now, c1, c2, c3, c4);
+        let backdrop_fade = if has_vid_frame && alpha < 0.99 {
+            Some(alpha)
+        } else {
+            None
+        };
+        self.render_backdrop(
+            d3d,
+            rtv,
+            w_px,
+            h_px,
+            st,
+            backdrop,
+            t_now,
+            c1,
+            c2,
+            c3,
+            c4,
+            backdrop_fade,
+        );
 
         // 3. Desktop mode foreground (`Lyrics` vs `Turntable`/`Sleeve`)
         let is_playing = st
@@ -189,7 +212,9 @@ impl LyricsStageRenderer {
             .map(|t| t.is_playing)
             .unwrap_or(false);
 
-        self.render_backdrop(d3d, rtv, w_px, h_px, st, backdrop, t_now, c1, c2, c3, c4);
+        self.render_backdrop(
+            d3d, rtv, w_px, h_px, st, backdrop, t_now, c1, c2, c3, c4, None,
+        );
 
         let elapsed = if is_compact && (!is_playing || st.lyrics_doc.is_none()) {
             (t_now as f64) % 9.4
@@ -260,14 +285,69 @@ impl LyricsStageRenderer {
         c2: [f32; 4],
         c3: [f32; 4],
         c4: [f32; 4],
+        blend_factor_alpha: Option<f32>,
     ) {
         match backdrop {
-            LyricsBackdropMode::Black => unsafe {
-                d3d.ctx.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0]);
-            },
-            LyricsBackdropMode::White => unsafe {
-                d3d.ctx.ClearRenderTargetView(rtv, &[0.96, 0.96, 0.96, 1.0]);
-            },
+            LyricsBackdropMode::Black => {
+                if let Some(a) = blend_factor_alpha {
+                    let u = CoverGlassUniforms {
+                        resolution: [w_px as f32, h_px as f32],
+                        time: t_now,
+                        blur_amount: 0.0,
+                        brightness: 0.0,
+                        vignette_amount: 0.0,
+                        refraction_strength: 0.0,
+                        _pad0: 0.0,
+                    };
+                    d3d.update_cb(&d3d.cb_160, &u);
+                    d3d.draw_fullscreen_quad_blended(
+                        rtv,
+                        w_px,
+                        h_px,
+                        &d3d.vs_cover,
+                        &d3d.ps_video_wallpaper,
+                        &d3d.cb_160,
+                        Some(&d3d.blank_srv),
+                        Some(a),
+                        false,
+                        false,
+                    );
+                } else {
+                    unsafe {
+                        d3d.ctx.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0]);
+                    }
+                }
+            }
+            LyricsBackdropMode::White => {
+                if let Some(a) = blend_factor_alpha {
+                    let u = CoverGlassUniforms {
+                        resolution: [w_px as f32, h_px as f32],
+                        time: t_now,
+                        blur_amount: 0.0,
+                        brightness: 0.96,
+                        vignette_amount: 0.0,
+                        refraction_strength: 0.0,
+                        _pad0: 0.0,
+                    };
+                    d3d.update_cb(&d3d.cb_160, &u);
+                    d3d.draw_fullscreen_quad_blended(
+                        rtv,
+                        w_px,
+                        h_px,
+                        &d3d.vs_cover,
+                        &d3d.ps_video_wallpaper,
+                        &d3d.cb_160,
+                        Some(&d3d.blank_srv),
+                        Some(a),
+                        false,
+                        false,
+                    );
+                } else {
+                    unsafe {
+                        d3d.ctx.ClearRenderTargetView(rtv, &[0.96, 0.96, 0.96, 1.0]);
+                    }
+                }
+            }
             LyricsBackdropMode::Cover => {
                 if let Some(ref srv) = d3d.artwork_srv {
                     let u = CoverGlassUniforms {
@@ -280,7 +360,7 @@ impl LyricsStageRenderer {
                         _pad0: 0.0,
                     };
                     d3d.update_cb(&d3d.cb_160, &u);
-                    d3d.draw_fullscreen_quad(
+                    d3d.draw_fullscreen_quad_blended(
                         rtv,
                         w_px,
                         h_px,
@@ -288,6 +368,7 @@ impl LyricsStageRenderer {
                         &d3d.ps_cover_glass,
                         &d3d.cb_160,
                         Some(srv),
+                        blend_factor_alpha,
                         false,
                         false,
                     );
@@ -321,14 +402,14 @@ impl LyricsStageRenderer {
                     glow_master_alpha: 1.0,
                     notch_width: 0.0,
                     notch_height: 0.0,
-                    _pad_live: 0.0,
+                    max_glow_dist: 0.0,
                     primary_color: c1,
                     secondary_color: c2,
                     accent_color: c3,
                     quaternary_color: c4,
                 };
                 d3d.update_cb(&d3d.cb_160, &u);
-                d3d.draw_fullscreen_quad(
+                d3d.draw_fullscreen_quad_blended(
                     rtv,
                     w_px,
                     h_px,
@@ -336,6 +417,7 @@ impl LyricsStageRenderer {
                     &d3d.ps_live_scene,
                     &d3d.cb_160,
                     None,
+                    blend_factor_alpha,
                     false,
                     false,
                 );
@@ -363,7 +445,7 @@ impl LyricsStageRenderer {
                     quaternary_color: c4,
                 };
                 d3d.update_cb(&d3d.cb_160, &u);
-                d3d.draw_fullscreen_quad(
+                d3d.draw_fullscreen_quad_blended(
                     rtv,
                     w_px,
                     h_px,
@@ -371,6 +453,7 @@ impl LyricsStageRenderer {
                     &d3d.ps_lyrics_backdrop,
                     &d3d.cb_160,
                     None,
+                    blend_factor_alpha,
                     false,
                     false,
                 );
@@ -466,6 +549,36 @@ impl LyricsStageRenderer {
             settings.lyrics_glow_halo as f32
         };
 
+        let raster_pt = if is_compact { 50.0 } else { 66.0 };
+        let scale_mult = hero_base_pt / raster_pt;
+
+        // Pre-warm all needed glyphs BEFORE binding D3D11 render targets & fly shaders,
+        // because Direct2D rasterization alters D3D11 immediate context pipeline state.
+        for node in &nodes {
+            if node.opacity <= 0.01 {
+                continue;
+            }
+            let between = if settings.lyrics_emoji_mix {
+                node.between_emoji.as_str()
+            } else {
+                ""
+            };
+            let trailing = if settings.lyrics_emoji_mix {
+                node.trailing_emoji.as_str()
+            } else {
+                ""
+            };
+            self.atlas.prepare_glyph(
+                d3d,
+                &node.text,
+                between,
+                trailing,
+                settings.lyrics_font,
+                node.font_variant,
+                raster_pt,
+            );
+        }
+
         unsafe {
             let vp = D3D11_VIEWPORT {
                 TopLeftX: 0.0,
@@ -537,9 +650,6 @@ impl LyricsStageRenderer {
                 }
             }
         }
-
-        let raster_pt = if is_compact { 50.0 } else { 66.0 };
-        let scale_mult = hero_base_pt / raster_pt;
 
         for node in nodes {
             if node.opacity <= 0.01 {
@@ -1199,79 +1309,81 @@ fn to_color32(rgba: [f32; 4], alpha_mult: f32) -> egui::Color32 {
 }
 
 pub fn configure_egui_fonts(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
-    fonts.font_data.insert(
-        "border_wall".to_string(),
-        egui::FontData::from_static(crate::fonts::EMBEDDED_FONTS[5].bytes),
-    );
-    let win_dir = std::env::var_os("WINDIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from("C:\\Windows"));
-    let fonts_dir = win_dir.join("Fonts");
+    static SHARED_FONTS: std::sync::OnceLock<egui::FontDefinitions> = std::sync::OnceLock::new();
+    let fonts = SHARED_FONTS.get_or_init(|| {
+        let mut fonts = egui::FontDefinitions::default();
+        let win_dir = std::env::var_os("WINDIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("C:\\Windows"));
+        let fonts_dir = win_dir.join("Fonts");
 
-    // Prepend real Windows system fonts ahead of Ubuntu-Light so UI matches SF Pro proportions & weights
-    let mut primary_chain: Vec<String> = Vec::new();
-    for (name, files) in [
-        ("win_segoe_var", &["SegUIVar.ttf", "segoeui.ttf"][..]),
-        ("win_tamil_latha", &["latha.ttf"][..]),
-        ("win_emoji", &["seguiemj.ttf"][..]),
-        ("win_symbol", &["seguisym.ttf"][..]),
-    ] {
-        for file in files {
-            if let Ok(bytes) = std::fs::read(fonts_dir.join(file)) {
-                fonts
-                    .font_data
-                    .insert(name.to_string(), egui::FontData::from_owned(bytes));
-                primary_chain.push(name.to_string());
-                break;
+        // Prepend real Windows system fonts ahead of Ubuntu-Light so UI matches SF Pro proportions & weights.
+        // Shared via OnceLock<FontDefinitions> (`Arc<[u8]>` inside FontData) so contexts don't duplicate font files in RAM.
+        let mut load_once = |key: &str, candidates: &[&str]| -> bool {
+            if fonts.font_data.contains_key(key) {
+                return true;
             }
-        }
-    }
-    if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-        for name in primary_chain.into_iter().rev() {
-            fam.insert(0, name);
-        }
-    }
-
-    // Dedicated Semibold / Display family for headings & Apple SF Pro bold weights
-    let mut bold_chain: Vec<String> = Vec::new();
-    for (name, files) in [
-        (
-            "win_segoe_sb",
-            &["seguisb.ttf", "segoeuib.ttf", "SegUIVar.ttf"][..],
-        ),
-        ("win_tamil_bold", &["lathab.ttf", "latha.ttf"][..]),
-        ("win_emoji_b", &["seguiemj.ttf"][..]),
-    ] {
-        for file in files {
-            if let Ok(bytes) = std::fs::read(fonts_dir.join(file)) {
-                fonts
-                    .font_data
-                    .entry(name.to_string())
-                    .or_insert_with(|| egui::FontData::from_owned(bytes));
-                bold_chain.push(name.to_string());
-                break;
-            }
-        }
-    }
-    if bold_chain.is_empty() {
-        if let Some(prop) = fonts.families.get(&egui::FontFamily::Proportional).cloned() {
-            fonts
-                .families
-                .insert(egui::FontFamily::Name("semibold".into()), prop);
-        }
-    } else {
-        if let Some(prop) = fonts.families.get(&egui::FontFamily::Proportional) {
-            for f in prop {
-                if !bold_chain.contains(f) {
-                    bold_chain.push(f.clone());
+            for file in candidates {
+                if let Ok(bytes) = std::fs::read(fonts_dir.join(file)) {
+                    fonts
+                        .font_data
+                        .insert(key.to_string(), egui::FontData::from_owned(bytes));
+                    return true;
                 }
             }
+            false
+        };
+
+        let mut primary_chain: Vec<String> = Vec::new();
+        for (key, files) in [
+            ("win_segoe_var", &["SegUIVar.ttf", "segoeui.ttf"][..]),
+            ("win_tamil_latha", &["latha.ttf"][..]),
+            ("win_emoji", &["seguiemj.ttf"][..]),
+            ("win_symbol", &["seguisym.ttf"][..]),
+        ] {
+            if load_once(key, files) {
+                primary_chain.push(key.to_string());
+            }
+        }
+        if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+            for name in primary_chain.into_iter().rev() {
+                fam.insert(0, name);
+            }
+        }
+
+        let mut bold_chain: Vec<String> = Vec::new();
+        if load_once(
+            "win_segoe_sb",
+            &["seguisb.ttf", "segoeuib.ttf", "SegUIVar.ttf"],
+        ) {
+            bold_chain.push("win_segoe_sb".to_string());
+        }
+        if load_once("win_tamil_bold", &["lathab.ttf", "latha.ttf"]) {
+            bold_chain.push("win_tamil_bold".to_string());
+        }
+        if fonts.font_data.contains_key("win_emoji") {
+            bold_chain.push("win_emoji".to_string());
+        }
+        if bold_chain.is_empty() {
+            if let Some(prop) = fonts.families.get(&egui::FontFamily::Proportional).cloned() {
+                fonts
+                    .families
+                    .insert(egui::FontFamily::Name("semibold".into()), prop);
+            }
+        } else {
+            if let Some(prop) = fonts.families.get(&egui::FontFamily::Proportional) {
+                for f in prop {
+                    if !bold_chain.contains(f) {
+                        bold_chain.push(f.clone());
+                    }
+                }
+            }
+            fonts
+                .families
+                .insert(egui::FontFamily::Name("semibold".into()), bold_chain);
         }
         fonts
-            .families
-            .insert(egui::FontFamily::Name("semibold".into()), bold_chain);
-    }
+    });
 
-    ctx.set_fonts(fonts);
+    ctx.set_fonts(fonts.clone());
 }

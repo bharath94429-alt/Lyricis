@@ -59,12 +59,16 @@ float cg_flow(float2 p, float m) {
 }
 
 float4 ps_cover_glass(VertexOut inp) : SV_Target {
-    float aspect = max(resolution.x / max(resolution.y, 1.0), 0.25);
-    float2 scale = aspect >= 1.0 ? float2(1.0, 1.0 / aspect) : float2(aspect, 1.0);
+    uint tw = 1, th = 1;
+    coverTex.GetDimensions(tw, th);
+    float texAspect = max((float)tw / max((float)th, 1.0), 0.1);
+    float screenAspect = max(resolution.x / max(resolution.y, 1.0), 0.1);
+    float ratio = screenAspect / texAspect;
+    float2 scale = ratio >= 1.0 ? float2(1.0, 1.0 / ratio) : float2(ratio, 1.0);
     float2 fillUv = (inp.uv - 0.5) * scale + 0.5;
     fillUv.y = 1.0 - fillUv.y;
 
-    float2 p = inp.uv * float2(aspect, 1.0) * 1.05;
+    float2 p = inp.uv * float2(screenAspect, 1.0) * 1.05;
     float m = time * 0.18;
     float e = 0.008;
     float f = cg_flow(p, m);
@@ -87,11 +91,26 @@ float4 ps_cover_glass(VertexOut inp) : SV_Target {
     float3 col = lerp(sharp, soft, saturate(blurAmount * 0.85 + 0.22 * pow(amount, 0.72)));
 
     float2 toward = grad / max(length(grad), 0.001);
-    col += pow(rim, 4.5) * saturate(dot(toward, float2(-0.6, -0.8))) * (0.28 * saturate(refractionStrength));
+    col += pow(max(rim, 0.0), 4.5) * saturate(dot(toward, float2(-0.6, -0.8))) * (0.28 * saturate(refractionStrength));
 
     float2 v = inp.uv - 0.5;
     float vignette = 1.0 - saturate(vignetteAmount) * smoothstep(0.32, 0.88, length(v * float2(1.05, 1.15)));
     float grain = (lhash21(inp.uv * resolution + frac(time * 7.3)) - 0.5) * 0.008;
     col = col * clamp(brightness, 0.25, 1.25) * vignette + grain;
     return float4(saturate(col), 1.0);
+}
+
+float4 ps_video_wallpaper(VertexOut inp) : SV_Target {
+    uint tw = 1, th = 1;
+    coverTex.GetDimensions(tw, th);
+    float texAspect = max((float)tw / max((float)th, 1.0), 0.1);
+    float screenAspect = max(resolution.x / max(resolution.y, 1.0), 0.1);
+    float ratio = screenAspect / texAspect;
+    float2 scale = ratio >= 1.0 ? float2(1.0, 1.0 / ratio) : float2(ratio, 1.0);
+    float2 fillUv = (inp.uv - 0.5) * scale + 0.5;
+    fillUv.y = 1.0 - fillUv.y;
+
+    float3 col = coverTex.SampleLevel(samp, clamp(fillUv, 0.001, 0.999), 0.0).rgb;
+    float a = saturate(brightness);
+    return float4(saturate(col) * a, a);
 }

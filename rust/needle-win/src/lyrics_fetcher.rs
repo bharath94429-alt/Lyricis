@@ -11,8 +11,9 @@ use std::time::Duration;
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
-    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
-    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS,
+    WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
+    WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
+    WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
 
 struct Cache {
@@ -319,9 +320,28 @@ pub fn winhttp_get(url: &str) -> Option<Vec<u8>> {
             let _ = WinHttpCloseHandle(h_session);
             return None;
         }
+        let _ = WinHttpSetTimeouts(h_req, 4000, 5000, 5000, 8000);
 
-        let ok = WinHttpSendRequest(h_req, None, None, 0, 0, 0).is_ok()
+        let mut ok = WinHttpSendRequest(h_req, None, None, 0, 0, 0).is_ok()
             && WinHttpReceiveResponse(h_req, std::ptr::null_mut()).is_ok();
+        if ok {
+            let mut status: u32 = 0;
+            let mut status_sz = std::mem::size_of::<u32>() as u32;
+            let mut header_idx = 0u32;
+            if WinHttpQueryHeaders(
+                h_req,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                PCWSTR::null(),
+                Some(&mut status as *mut u32 as *mut _),
+                &mut status_sz,
+                &mut header_idx,
+            )
+            .is_ok()
+                && !(200..300).contains(&status)
+            {
+                ok = false;
+            }
+        }
 
         let mut out = Vec::new();
         if ok {

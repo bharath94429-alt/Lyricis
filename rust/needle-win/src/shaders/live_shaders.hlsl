@@ -26,7 +26,7 @@ cbuffer LiveUniforms : register(b0) {
     float glowMasterAlpha;
     float notchWidth;
     float notchHeight;
-    float _padLive;
+    float maxGlowDist;
 
     float4 primaryColor;
     float4 secondaryColor;
@@ -264,6 +264,11 @@ float4 ps_glow_rim(VertexOut inp) : SV_Target {
         falloff *= (0.74 + 0.26 * sin(t * 1.15));
     }
 
+    if (maxGlowDist > 1.0) {
+        float edgeDist = min(min(px.x, resolution.x - px.x), min(px.y, (resolution.y - px.y) * 0.72));
+        falloff *= smoothstep(maxGlowDist, maxGlowDist * 0.42, edgeDist);
+    }
+
     float baseLevel = (isSynced > 0.0) ? (0.48 + reactiveEnergy * 0.65) : 0.80;
     float alpha = clamp(falloff * inwardMask * glowBrightness * pulse * baseLevel * glowMasterAlpha, 0.0, 0.94);
     float3 finalRgb = lerp(col, float3(1.0, 1.0, 1.0), core * 0.28 * glowCoreSharpness);
@@ -272,8 +277,8 @@ float4 ps_glow_rim(VertexOut inp) : SV_Target {
 
 // Apple macOS HUD frosted vibrancy tint matching SettingsWindowView.swift
 // Uses edge-to-edge fill so DWM DWMWCP_ROUND handles rounded window clipping + shadow without corner artifacts.
-float4 ps_panel_glass(VSOut input) : SV_TARGET {
-    float2 uv = input.uv;
+float4 ps_panel_glass(VertexOut input) : SV_TARGET {
+    float2 uv = float2(input.uv.x, 1.0 - input.uv.y);
     float2 res = max(resolution, float2(1.0, 1.0));
     float2 px = uv * res;
     float t = time * 0.25;
